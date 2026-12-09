@@ -2,7 +2,7 @@
 
 A planned Windows-native, consumer-friendly VM manager for stock QEMU — "GNOME Boxes simplicity + UTM polish + virt-manager power" for Windows 11. Users should be able to create, install, run, snapshot and clone VMs without a terminal or QEMU syntax.
 
-**There is no code yet.** The full product specification and acceptance tests are in [`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md) (§ numbers below refer to it). This file is the short instruction sheet. Work in milestones through reviewed PRs; the spec's "never stop / autonomous execution" wording (§89–90) no longer applies.
+**Status:** the solution exists and milestones M0–M10 are implemented (see [`README.md`](README.md) for the current feature surface). The full product specification and acceptance tests are in [`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md) (§ numbers below refer to it). This file is the short instruction sheet. Work in milestones through reviewed PRs; the spec's "never stop / autonomous execution" wording (§89–90) no longer applies.
 
 ## Stack (settled)
 
@@ -10,7 +10,7 @@ A planned Windows-native, consumer-friendly VM manager for stock QEMU — "GNOME
 - C++/WinRT only behind a narrow boundary where it clearly pays off: Direct3D guest framebuffer rendering, low-level input, high-throughput pixel upload (§2, §30).
 - QEMU runs as a **separate process**; we never link or copy QEMU source (§6, §67).
 - Acceleration: **WHPX** (Windows Hypervisor Platform) when available, TCG otherwise. **Never HAXM** — it is discontinued (§7–8).
-- Control via **QMP** over a local-only transport: named pipe preferred, otherwise loopback TCP. Never bind `0.0.0.0`, never expose QMP on the LAN (§9–10).
+- Control via **QMP** over a local-only transport: named pipe (pipe chardev) since the audit fix; loopback TCP only in tests/fallback. Never bind `0.0.0.0`, never expose QMP on the LAN (§9–10).
 
 ## Target layout (§78)
 
@@ -20,19 +20,19 @@ src/Core/           VM model, configuration, presets, lifecycle, diagnostics —
 src/Qemu/           runtime discovery, capabilities, command builder, processes, QMP, guest agent, qemu-img
 src/Storage/ Networking/ Firmware/ Security/ Integration/ Display/
 src/Native/GuestDisplay/   C++/WinRT renderer (only if needed)
-tests/              unit (Core/Qemu without XAML), fake QMP server, real-QEMU integration, UI automation
+tests/              unit (Core/Qemu without XAML), fake QMP server, real-QEMU integration, UI layout + launch smoke
 ```
 
 No circular dependencies; `Core` must be unit-testable without XAML.
 
 ## First milestones
 
-1. **M0 Foundation** — solution + projects above, settings/persistence, logging, CI on `windows-latest` running `dotnet build` and `dotnet test`, packaging skeleton (MSIX).
+1. **M0 Foundation** — solution + projects above, settings/persistence, logging, CI on `windows-latest` running `dotnet build` and `dotnet test`, unpackaged single-file packaging (MSIX not yet produced).
 2. **M1 QEMU runtime** — locate/manage a QEMU install, `qemu-img`, capability probing (`-accel help`, `-machine help`, `-device help`), WHPX detection, command generation with unit tests.
 3. **M2–M3** — VM configuration model, presets, storage, UEFI firmware, user-mode networking, process lifecycle, a real QMP client with events (tested against a fake QMP server, §70).
 4. **M4** — express "create VM from ISO" wizard that boots a guest. A good first public demo is M4 with the guest shown in QEMU's own window; the embedded display (M5) comes after.
 
-When the solution exists, list the exact build/test/run commands in a **Commands** section here.
+The exact build/test/run commands are listed in the **Commands** section below.
 
 ## Commands
 
@@ -40,7 +40,8 @@ When the solution exists, list the exact build/test/run commands in a **Commands
 # Restore & build the full solution
 dotnet build WinQemu.sln
 
-# Run all unit, fake-QMP, real-QEMU integration, and UI automation test suites
+# Run all unit, fake-QMP, real-QEMU integration, and UI layout + launch-smoke test suites
+# (CI runs the same solution through scripts/test-all.ps1)
 dotnet test WinQemu.sln
 
 # Run individual test suites

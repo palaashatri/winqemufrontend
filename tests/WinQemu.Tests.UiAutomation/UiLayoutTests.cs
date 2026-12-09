@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Xml.Linq;
 using WinQemu.Core.Models;
 using WinQemu.Display;
@@ -7,7 +8,27 @@ using Xunit;
 
 namespace WinQemu.Tests.UiAutomation;
 
-public sealed class UiAutomationTests
+/// <summary>
+/// Discovery-time skip for the launch smoke test: xUnit v2 has no usable
+/// runtime-skip API (verified against xunit 2.9.2 — see the launch smoke
+/// test), so absence of a built exe is reported as Skipped here instead.
+/// </summary>
+public sealed class RequiresBuiltAppFactAttribute : FactAttribute
+{
+    public RequiresBuiltAppFactAttribute()
+    {
+        if (UiLayoutTests.LocateAppExe() is null)
+        {
+            Skip = "WinQemu.App.exe not built; build src/App first";
+        }
+    }
+}
+
+// Issue #48: this suite checks XAML layout/accessibility metadata and
+// presenter math; it does not automate the live UI (the project name is
+// retained to avoid solution churn). The one real launch check is the
+// LaunchSmoke trait test at the bottom of this file.
+public sealed class UiLayoutTests
 {
     private static string GetRepoRoot()
     {
@@ -183,5 +204,97 @@ public sealed class UiAutomationTests
         Assert.Equal(0xFF0Du, RfbVncClient.MapWindowsVirtualKeyToX11Keysym(0x0D)); // Enter
         Assert.Equal(0xFF1Bu, RfbVncClient.MapWindowsVirtualKeyToX11Keysym(0x1B)); // Escape
         Assert.Equal(0xFF51u, RfbVncClient.MapWindowsVirtualKeyToX11Keysym(0x25)); // Left Arrow
+    }
+
+    internal static string? LocateAppExe()
+    {
+        var fromEnv = Environment.GetEnvironmentVariable("WINQEMU_APP_EXE");
+        if (!string.IsNullOrWhiteSpace(fromEnv) && File.Exists(fromEnv))
+        {
+            return fromEnv;
+        }
+
+        var repoRoot = GetRepoRoot();
+        var appBinDir = Path.Combine(repoRoot, "src", "App", "bin");
+        if (Directory.Exists(appBinDir))
+        {
+            var built = Directory.EnumerateFiles(appBinDir, "WinQemu.App.exe", SearchOption.AllDirectories)
+                .OrderByDescending(p => File.GetLastWriteTimeUtc(p))
+                .FirstOrDefault();
+            if (built is not null)
+            {
+                return built;
+            }
+        }
+
+        var published = Path.Combine(repoRoot, "artifacts", "win-x64", "WinQemu.App.exe");
+        return File.Exists(published) ? published : null;
+    }
+
+    // Issue #48: the only test that launches the real application. It proves
+    // the built exe starts and shows/responds as a window; layout XAML
+    // checks above cannot catch broken code-behind or startup crashes.
+    [RequiresBuiltAppFact]
+    [Trait("Category", "LaunchSmoke")]
+    public void AppLaunchSmoke_BuiltExe_StaysAliveWithWindow()
+    {
+        // RequiresBuiltAppFact already skips this test at discovery time when
+        // no exe exists (xUnit v2 has no usable runtime-skip API:
+        // Xunit.Sdk.SkipException's only constructor is private in xunit
+        // 2.9.2 and Assert.Skip does not exist in v2).
+        var exePath = LocateAppExe();
+        Assert.NotNull(exePath);
+
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = exePath!,
+            UseShellExecute = false
+        });
+        Assert.NotNull(process);
+
+        try
+        {
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
+            var hasWindowOrResponds = false;
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                process.Refresh();
+                if (process.HasExited)
+                {
+                    break;
+                }
+
+                if (!string.IsNullOrWhiteSpace(process.MainWindowTitle) || process.Responding)
+                {
+                    hasWindowOrResponds = true;
+                    break;
+                }
+
+                Thread.Sleep(250);
+            }
+
+            process.Refresh();
+            // ExitCode throws while the process is still running, so read it only after HasExited.
+            var exitInfo = process.HasExited ? $"code {process.ExitCode}" : "still running";
+            Assert.False(process.HasExited,
+                $"WinQemu.App.exe exited early ({exitInfo}) during launch smoke test.");
+            Assert.True(hasWindowOrResponds,
+                "WinQemu.App.exe stayed alive but never showed a window title nor responded within 15s.");
+        }
+        finally
+        {
+            try
+            {
+                process.Refresh();
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(5000);
+                }
+            }
+            catch
+            {
+            }
+        }
     }
 }
