@@ -276,11 +276,11 @@
                                 Style="{StaticResource SidebarNavButtonStyle}"
                                 Click="OnProvisionShowcaseClick"
                                 AutomationProperties.AutomationId="ProvisionMultiArchBtn"
-                                AutomationProperties.Name="Provision Bootable Linux, FreeBSD, Windows, and macOS VMs across all architectures"
-                                ToolTipService.ToolTip="Populate bootable Linux, FreeBSD, Windows, and macOS VMs across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64">
+                                AutomationProperties.Name="Provision synthetic demo VMs (not real OS installs)"
+                                ToolTipService.ToolTip="Provision synthetic demo VMs (not real OS installs) across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64">
                             <StackPanel Orientation="Horizontal" Spacing="12">
                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="16" />
-                                <TextBlock x:Name="QuickShowcaseLabel" Text="Provision 9 VMs" VerticalAlignment="Center" />
+                                <TextBlock x:Name="QuickShowcaseLabel" Text="Provision synthetic demo VMs (not real OS installs)" VerticalAlignment="Center" TextWrapping="Wrap" />
                             </StackPanel>
                         </Button>
 
@@ -623,7 +623,7 @@
                                                     ToolTipService.ToolTip="More VM Actions">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE712;" FontSize="14" />
                                                 <Button.Flyout>
-                                                    <MenuFlyout>
+                                                    <MenuFlyout Opening="OnCardActionMenuOpening">
                                                         <MenuFlyoutItem Text="Open Embedded Display" Tag="{x:Bind}" Click="OnCardOpenDisplayClick">
                                                             <MenuFlyoutItem.Icon>
                                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7F4;" />
@@ -792,13 +792,13 @@
                                             <TextBlock x:Name="ConsolePauseText" Text="Pause" />
                                         </StackPanel>
                                     </Button>
-                                    <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleResetClick" AutomationProperties.Name="Reset VM">
+                                    <Button x:Name="ConsoleResetBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleResetClick" AutomationProperties.Name="Reset VM">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE72C;" FontSize="13" />
                                             <TextBlock Text="Reset" />
                                         </StackPanel>
                                     </Button>
-                                    <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleForceOffClick" AutomationProperties.Name="Force Stop VM" ToolTipService.ToolTip="Immediately power off the virtual machine">
+                                    <Button x:Name="ConsoleForceOffBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleForceOffClick" AutomationProperties.Name="Force Stop VM" ToolTipService.ToolTip="Immediately power off the virtual machine">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7E8;" FontSize="13" />
                                             <TextBlock Text="Force Off" />
@@ -838,13 +838,13 @@
                                         <ComboBoxItem Content="1:1 Pixel" />
                                     </ComboBox>
                                     <Border Width="1" Height="20" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="2,0" />
-                                    <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleCaptureScreenshotClick" AutomationProperties.AutomationId="ConsoleCaptureBtn" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Save guest framebuffer screenshot to PNG">
+                                    <Button x:Name="ConsoleCaptureBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleCaptureScreenshotClick" AutomationProperties.AutomationId="ConsoleCaptureBtn" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Save guest framebuffer screenshot to PNG">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE722;" FontSize="13" />
                                             <TextBlock Text="Capture" />
                                         </StackPanel>
                                     </Button>
-                                    <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleDetachWindowClick" AutomationProperties.Name="Detach VM into Separate Window" ToolTipService.ToolTip="Open this VM in a standalone window">
+                                    <Button x:Name="ConsoleDetachBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleDetachWindowClick" AutomationProperties.Name="Detach VM into Separate Window" ToolTipService.ToolTip="Open this VM in a standalone window">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" FontSize="13" />
                                             <TextBlock Text="Detach" />
@@ -885,7 +885,8 @@
                                       Background="Transparent"
                                       PointerPressed="OnEmbeddedViewportPointerPressed"
                                       PointerMoved="OnEmbeddedViewportPointerMoved"
-                                      PointerReleased="OnEmbeddedViewportPointerReleased">
+                                      PointerReleased="OnEmbeddedViewportPointerReleased"
+                                      PointerWheelChanged="OnEmbeddedViewportPointerWheelChanged">
                                     <Image x:Name="EmbeddedFramebufferImage"
                                            Stretch="Uniform"
                                            HorizontalAlignment="Center"
@@ -1566,7 +1567,7 @@
 
                             <StackPanel Spacing="4">
                                 <TextBlock Text="Multi-Architecture Virtualization Lab &amp; Official OS Downloads" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap" />
-                                <TextBlock Text="Provision ready-to-boot virtual machines across Linux, FreeBSD, Windows, and macOS spanning x86_64, i386, ARM64 (aarch64), RISC-V 64 (riscv64), and PowerPC 64 (ppc64), or copy official open-source distribution ISO links."
+                                <TextBlock Text="Provision synthetic demo VMs (not real OS installs) spanning x86_64, i386, ARM64 (aarch64), RISC-V 64 (riscv64), and PowerPC 64 (ppc64), or copy official open-source distribution ISO links."
                                            Style="{StaticResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
@@ -1576,9 +1577,9 @@
                                 <StackPanel Spacing="10">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                        <TextBlock Text="1-Click Multi-Architecture Bootable VM Suite" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                        <TextBlock Text="Synthetic demo VM suite (not real OS installs)" Style="{StaticResource BodyStrongTextBlockStyle}" />
                                     </StackPanel>
-                                    <TextBlock Text="Creates and configures 9 self-contained bootable VMs (Ubuntu x86_64, Alpine ARM64, Debian RISC-V 64, Linux i386, FreeBSD x86_64, FreeBSD ARM64, Windows 11 x86_64, macOS Darwin x86_64, and Mac OS PowerPC64 mac99)."
+                                    <TextBlock Text="Creates synthetic demo VMs (not real OS installs) that print a synthetic boot banner; they are not real Linux, Windows, or macOS installs."
                                                Style="{StaticResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -1595,13 +1596,13 @@
                                         <Button x:Name="DownloadsProvisionBtn" Grid.Row="0" Grid.Column="0" CornerRadius="4" Click="OnProvisionShowcaseClick" Style="{StaticResource AccentButtonStyle}">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="14" />
-                                                <TextBlock Text="Provision All 9 Multi-Arch VMs" FontWeight="SemiBold" />
+                                                <TextBlock Text="Provision synthetic demo VMs (not real OS installs)" FontWeight="SemiBold" />
                                             </StackPanel>
                                         </Button>
                                         <Button x:Name="DownloadsBootAllBtn" Grid.Row="0" Grid.Column="1" CornerRadius="4" Click="OnBootAndScreenshotAllShowcaseVmsClick" AutomationProperties.AutomationId="BootAllShowcaseBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7F4;" FontSize="14" />
-                                                <TextBlock Text="Boot &amp; Screenshot All VMs" />
+                                                <TextBlock Text="Boot &amp; Screenshot Synthetic Demo VMs" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
