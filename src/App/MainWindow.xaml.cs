@@ -3566,7 +3566,7 @@ public sealed partial class MainWindow : Window
             await Task.Delay(500);
             CaptureWindowScreenshot(Path.Combine(outputDir, "07-multiarch-lab-and-downloads.png"));
 
-            // 8. Capture Settings & Diagnostics View (showing 100/100 Readiness Score & WHPX status)
+            // 8. Capture Settings & Diagnostics View (readiness diagnostics & WHPX status)
             PopulateSettingsAndDiagnosticsView();
             SwitchActiveView(SettingsViewPanel);
             await Task.Delay(500);

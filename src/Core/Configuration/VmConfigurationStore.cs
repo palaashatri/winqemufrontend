@@ -734,17 +734,9 @@ public sealed class VmConfigurationStore
             candidates.Add(Path.Combine(userProfile, "scoop", "apps", "qemu", "current", "qemu-img.exe"));
         }
 
-        var pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrWhiteSpace(pathEnv))
-        {
-            foreach (var part in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (part.Contains("qemu", StringComparison.OrdinalIgnoreCase))
-                {
-                    candidates.Add(Path.Combine(part, "qemu-img.exe"));
-                }
-            }
-        }
+        // Deliberately no PATH search: a PATH-resolved qemu-img would be a
+        // same-user hijack vector (audit #31). Explicit absolute install
+        // locations only, matching QemuRuntimeLocator's candidate policy.
 
         return candidates.FirstOrDefault(File.Exists);
     }

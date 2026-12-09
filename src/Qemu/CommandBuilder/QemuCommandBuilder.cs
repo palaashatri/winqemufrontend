@@ -466,7 +466,8 @@ public static class QemuCommandBuilder
 
         var fileName = Path.GetFileName(firmware.CodeFilePath);
         return (vm.Firmware.EnableSecureBoot || vm.Security.EnableSecureBoot) &&
-               (fileName.Contains("secure", StringComparison.OrdinalIgnoreCase) ||
+               (firmware.IsSecureBootCode ||
+                fileName.Contains("secure", StringComparison.OrdinalIgnoreCase) ||
                 fileName.Contains("secboot", StringComparison.OrdinalIgnoreCase));
     }
 
