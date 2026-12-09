@@ -27,7 +27,7 @@
 - **Embedded Guest Display + Detachable Multi-Window Console**:
   - Pure-C# RFB 3.8 localhost VNC client (`127.0.0.1:<port>`) + unsafe dirty-rectangle BGRA blitter (`FastFramebufferPresenter`), aspect-ratio scaling, keyboard X11 keysym mapping, mouse pointer coordinate scaling, clipboard sync, and zero-dependency PNG screenshot capture.
 - **Event-Driven QMP Control Plane & Developer Drawer**:
-  - Full asynchronous JSON QMP client over loopback TCP with greeting/capabilities handshake, request ID correlation, out-of-order response matching, live `STOP`/`RESUME`/`RESET`/`POWERDOWN`/`SHUTDOWN` events, interactive QMP Protocol Inspector (with destructive command guard), and live `COM1`/`ttyAMA0` Serial Console.
+  - Full asynchronous JSON QMP client over a local named pipe (loopback TCP only in tests/fallback) with greeting/capabilities handshake, request ID correlation, out-of-order response matching, live `STOP`/`RESUME`/`RESET`/`POWERDOWN`/`SHUTDOWN` events, interactive QMP Protocol Inspector (with destructive command guard), and live `COM1`/`ttyAMA0` Serial Console.
 - **QCOW2 Snapshots, Full & Linked Clones, and `.qvm` Portable Packages**:
   - Offline (`qemu-img snapshot`) and live (`savevm`/`loadvm`/`delvm`) snapshots, full independent clones, fast backing-file linked clones with dependency-graph deletion protection, and Zip-Slip-hardened `.qvm` export/import.
 
@@ -49,7 +49,7 @@
 |---|---|
 | ![Express New VM Wizard](docs/qa-screenshots/04-express-new-vm-wizard.png) | ![Advanced Hardware Editor](docs/qa-screenshots/05-advanced-hardware-editor.png) |
 
-| QCOW2 Snapshots & Linked/Full Cloning | Settings, WHPX Status & 100/100 Readiness Report |
+| QCOW2 Snapshots & Linked/Full Cloning | Settings, WHPX Status & Diagnostics Readiness Report |
 |---|---|
 | ![Snapshots and Cloning](docs/qa-screenshots/06-snapshots-and-cloning.png) | ![Settings and Diagnostics](docs/qa-screenshots/08-settings-and-diagnostics.png) |
 
@@ -77,11 +77,11 @@ Every screenshot below was captured from a live `qemu-system-<arch>` process run
 
 #### Windows & macOS / Darwin Across `x86_64` (WHPX) and `ppc64` (PowerPC 64 `mac99` OpenBIOS)
 
-| Windows 11 Pro 24H2 (`x86_64` — WHPX) | macOS / Darwin 24.3 (`x86_64` — Q35 + ICH9 AHCI + WHPX) |
+| Synthetic: Windows 11 Pro 24H2 (`x86_64` — WHPX) | Synthetic: macOS / Darwin 24.3 (`x86_64` — Q35 + ICH9 AHCI + WHPX) |
 |---|---|
 | ![Windows 11 x86_64](docs/qa-screenshots/15-app-window-windows-11-pro-24h2-(x86_64).png) | ![macOS Darwin x86_64](docs/qa-screenshots/16-app-window-macos-darwin-24_3-(x86_64).png) |
 
-| Mac OS X / Darwin PowerPC 64 (`ppc64` — PowerMac G5 `970fx` `mac99` OpenBIOS) | Multi-Architecture Lab & Official OS Catalog |
+| Synthetic: Mac OS X / Darwin PowerPC 64 (`ppc64` — PowerMac G5 `970fx` `mac99` OpenBIOS) | Multi-Architecture Lab & Official OS Catalog |
 |---|---|
 | ![Mac OS X PowerPC 64](docs/qa-screenshots/17-app-window-mac-os-x-_-darwin-powerpc-(ppc64-mac99).png) | ![Multi-Arch Lab](docs/qa-screenshots/07-multiarch-lab-and-downloads.png) |
 
@@ -93,7 +93,8 @@ Every screenshot below was captured from a live `qemu-system-<arch>` process run
 # Restore & build the full solution
 dotnet build WinQemu.sln
 
-# Run all 4 automated test suites (Unit, FakeQmp, QemuIntegration, UiAutomation)
+# Run all automated test suites (Unit, FakeQmp, QemuIntegration, UI layout + launch smoke)
+# CI runs the same solution through scripts/test-all.ps1
 dotnet test WinQemu.sln
 
 # Launch the WinUI 3 application
@@ -109,7 +110,7 @@ dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=AR
 
 ### Prebuilt CI & Nightly Binaries (GitHub Actions & GitLab CI)
 
-- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Every push/PR, manual `workflow_dispatch`, and scheduled nightly run (`02:00 UTC`) builds and tests all 4 suites on `windows-latest`, then publishes `WinQemu-win-x64.zip`, `WinQemu-win-arm64.zip`, and `SHA256SUMS.txt` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days). Each ZIP contains only `WinQemu.App.exe`, `README.md`, and `THIRD_PARTY_NOTICES.md`.
+- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Pushes and PRs build and test on `windows-latest` (including the real-QEMU integration suite; QEMU is installed in CI). Release binaries are published only for scheduled nightly runs (`02:00 UTC`), tags, and pushes to `main`: those runs publish `WinQemu-win-x64.zip` and `WinQemu-win-arm64.zip` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days), smoke-launch the published exe, and then generate `SHA256SUMS.txt` and a package inventory in a separate `checksums` job from the downloaded artifact. Each ZIP contains only `WinQemu.App.exe`, `README.md`, and `THIRD_PARTY_NOTICES.md`. Packaging is currently **unpackaged single-file executables via CI artifacts — no MSIX is produced yet**, and artifacts are unsigned (no signing certificate is configured).
 - **GitLab CI Nightly Pipeline** ([`.gitlab-ci.yml`](.gitlab-ci.yml)): Configure a GitLab Windows runner (tagged `windows`) and schedule a recurring pipeline (e.g. `0 2 * * *`) to run `build:windows` -> `test:windows` -> `package:binaries`, producing downloadable `WinQemu-win-x64.zip`, `WinQemu-win-arm64.zip`, and `SHA256SUMS.txt` job artifacts (30-day expiry).
 - **Local Standalone Binaries**: Running the `dotnet publish` command above produces a single self-contained executable `artifacts/win-x64/WinQemu.App.exe` (bundling the Windows App SDK and .NET 10 runtime; download or point to QEMU in **Settings** or use the in-app **Install QEMU** button).
 

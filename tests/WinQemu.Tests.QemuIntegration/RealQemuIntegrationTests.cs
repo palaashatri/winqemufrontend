@@ -62,6 +62,42 @@ public sealed class RequiresQemuFactAttribute : FactAttribute
     }
 }
 
+/// <summary>
+/// Issue #46 (verified against xunit 2.9.2): xUnit v2 has no usable runtime
+/// skip API usable from a test body — <c>Xunit.Sdk.SkipException</c> has only
+/// a private constructor and there is no <c>Assert.Skip</c> — so the WHPX
+/// probe runs at discovery time here and the test is reported as Skipped
+/// (counted in the CI TRX gate) whenever WHPX is not Working.
+/// </summary>
+public sealed class RequiresWorkingWhpxFactAttribute : FactAttribute
+{
+    public RequiresWorkingWhpxFactAttribute()
+    {
+        var runtime = QemuRuntimeLocator.Discover();
+        if (!runtime.IsAvailable || string.IsNullOrWhiteSpace(runtime.QemuSystemX86_64Path))
+        {
+            Skip = "QEMU runtime is not installed on this machine.";
+            return;
+        }
+
+        WhpxProbeReport report;
+        try
+        {
+            report = WhpxDetector.ProbeAsync(runtime.QemuSystemX86_64Path).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Skip = "WHPX probe failed on this host: " + ex.Message;
+            return;
+        }
+
+        if (report.Status != WhpxAccelerationStatus.Working)
+        {
+            Skip = "WHPX not working on this host: " + report.Status;
+        }
+    }
+}
+
 public sealed class RealQemuIntegrationTests
 {
     [RequiresQemuFact(requireX86_64: true, requireQemuImg: true)]
@@ -170,7 +206,7 @@ public sealed class RealQemuIntegrationTests
         }
     }
 
-    [RequiresQemuFact(requireX86_64: true, requireQemuImg: false)]
+    [RequiresWorkingWhpxFact]
     public async Task RealQemu_WhpxProbeAndHardwareAcceleratedSmokeTest()
     {
         var runtime = QemuRuntimeLocator.Discover();
@@ -179,7 +215,12 @@ public sealed class RealQemuIntegrationTests
         var report = await WhpxDetector.ProbeAsync(runtime.QemuSystemX86_64Path);
         Assert.NotNull(report.UserFriendlyTitle);
 
-        if (report.Status == WhpxAccelerationStatus.Working)
+        // Issue #46: no silent early-pass. RequiresWorkingWhpxFact already
+        // marked this test Skipped at discovery time if WHPX is not Working
+        // on this host (xUnit v2 has no usable runtime-skip API - see the
+        // attribute), so reaching here with a non-Working status is a failure.
+        Assert.Equal(WhpxAccelerationStatus.Working, report.Status);
+
         {
             var testRoot = Path.Combine(Path.GetTempPath(), $"winqemu-whpx-{Guid.NewGuid():N}");
             Directory.CreateDirectory(testRoot);
@@ -230,6 +271,7 @@ public sealed class RealQemuIntegrationTests
         try
         {
             var presetIds = new[] { "generic-i386", "generic-aarch64", "generic-riscv64", "macos-ppc64" };
+            var bootedCount = 0;
             await using var procManager = new QemuProcessManager();
 
             foreach (var presetId in presetIds)
@@ -256,7 +298,12 @@ public sealed class RealQemuIntegrationTests
 
                 await session.ForceStopAsync();
                 Assert.Equal(VmState.Stopped, session.StateMachine.State);
+                bootedCount++;
             }
+
+            // Issue #46: booting a single architecture is not a pass.
+            Assert.True(bootedCount >= 3,
+                $"Expected at least 3 multi-arch targets to boot, but only {bootedCount} did.");
         }
         finally
         {
@@ -339,6 +386,59 @@ public sealed class RealQemuIntegrationTests
 
             await session.ForceStopAsync();
             Assert.Equal(VmState.Stopped, session.StateMachine.State);
+        }
+        finally
+        {
+            try { Directory.Delete(testRoot, recursive: true); } catch { }
+        }
+    }
+
+    // Issue #47(e): offline snapshot must cover every qcow2 disk, not just
+    // the primary one. Requires a real qemu-img; skipped (not passed) when
+    // absent. In CI QEMU is installed before this suite runs (issue #46).
+    [RequiresQemuFact(requireX86_64: false, requireQemuImg: true)]
+    public async Task RealQemu_OfflineSnapshot_CoversAllQcow2DisksTest()
+    {
+        var runtime = QemuRuntimeLocator.Discover();
+        // RequiresQemuFact(requireQemuImg: true) above already skips this
+        // test at discovery time when qemu-img is absent (xUnit v2 has no
+        // usable runtime-skip API - see RequiresWorkingWhpxFactAttribute).
+        Assert.False(string.IsNullOrWhiteSpace(runtime.QemuImgPath));
+
+        var testRoot = Path.Combine(Path.GetTempPath(), $"winqemu-multidisk-snap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(testRoot);
+
+        try
+        {
+            var vmDir = Path.Combine(testRoot, "MultiDiskVm");
+            VmDirectoryLayout.EnsureStructure(vmDir);
+
+            var preset = GuestPresetCatalog.GetByIdOrDefault("ubuntu");
+            var vm = GuestPresetCatalog.CreateVmFromPreset(preset, "MultiDisk Snap VM", vmDir, null, 256, 1, 1);
+
+            var secondDiskPath = Path.Combine(vmDir, VmDirectoryLayout.DisksSubdir, "data.qcow2");
+            vm.Storage[0].Format = "qcow2";
+            vm.Storage.Add(new VmStorageDevice
+            {
+                Id = "disk1",
+                Name = "Data Disk",
+                Media = "disk",
+                Format = "qcow2",
+                Path = secondDiskPath
+            });
+
+            var qemuImg = new QemuImgClient(runtime.QemuImgPath);
+            await qemuImg.CreateDiskAsync(vm.Storage[0].Path, 64L * 1024 * 1024, "qcow2");
+            await qemuImg.CreateDiskAsync(secondDiskPath, 64L * 1024 * 1024, "qcow2");
+
+            var snapManager = new SnapshotManager();
+            var snap = await snapManager.CreateSnapshotAsync(vm, "MultiDisk Baseline", "Both disks", qemuImg);
+
+            foreach (var disk in vm.Storage.Where(d => string.Equals(d.Media, "disk", StringComparison.OrdinalIgnoreCase)))
+            {
+                var inspection = await qemuImg.InspectAsync(disk.Path);
+                Assert.Contains(inspection.Snapshots, s => string.Equals(s.Name, snap.Tag, StringComparison.Ordinal));
+            }
         }
         finally
         {
