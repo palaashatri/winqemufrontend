@@ -23,10 +23,10 @@ public sealed class QemuTargetCapabilities
         Accelerators.Contains(accel, StringComparer.OrdinalIgnoreCase);
 
     public bool SupportsDevice(string deviceName) =>
-        Devices.Count == 0 || Devices.Contains(deviceName, StringComparer.OrdinalIgnoreCase);
+        Devices.Count > 0 && Devices.Contains(deviceName, StringComparer.OrdinalIgnoreCase);
 
     public bool SupportsMachine(string machineName) =>
-        Machines.Count == 0 ||
+        Machines.Count > 0 &&
         Machines.Any(m => string.Equals(m, machineName, StringComparison.OrdinalIgnoreCase) ||
                           m.StartsWith(machineName + "-", StringComparison.OrdinalIgnoreCase));
 
@@ -296,17 +296,43 @@ public sealed class QemuCapabilityProber
             psi.ArgumentList.Add(arg);
         }
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
         using var proc = Process.Start(psi);
         if (proc is null)
         {
             return string.Empty;
         }
 
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        var stdout = await stdoutTask.ConfigureAwait(false);
-        var stderr = await stderrTask.ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(stdout) ? stderr : stdout;
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            try { await proc.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+        }
+
+        string stdout;
+        string stderr;
+        try { stdout = await stdoutTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch { stdout = string.Empty; }
+        try { stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch { stderr = string.Empty; }
+
+        if (string.IsNullOrWhiteSpace(stdout))
+        {
+            return stderr;
+        }
+        return string.IsNullOrWhiteSpace(stderr) ? stdout : $"{stdout}\n{stderr}";
     }
 }

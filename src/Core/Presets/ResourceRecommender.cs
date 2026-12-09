@@ -45,7 +45,7 @@ public static class ResourceRecommender
             HostTotalMemoryMiB: totalHostRamMiB,
             RecommendedVcpus: recCpus,
             MinimumVcpus: 1,
-            MaximumSafeVcpus: totalHostCpus,
+            MaximumSafeVcpus: maxSafeCpus,
             HostLogicalProcessors: totalHostCpus,
             RecommendedDiskGiB: preset.RecommendedDiskGiB,
             WarningMessage: warning);

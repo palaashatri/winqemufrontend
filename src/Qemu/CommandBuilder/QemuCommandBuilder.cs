@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -12,12 +13,16 @@ public sealed record QemuRuntimeEndpoints(
     int? SerialPort,
     int? GuestAgentPort,
     int? TpmEmulatorPort,
-    string? TpmSocketPath = null);
+    string? TpmSocketPath = null)
+{
+    public string QmpPipeName { get; init; } = "";
+}
 
 public sealed record QemuFirmwareResolution(
     string? CodeFilePath,
     string? WritableVarsFilePath,
-    bool UsePflash);
+    bool UsePflash,
+    bool IsSecureBootCode = false);
 
 public sealed record QemuLaunchSpec(
     string ExecutablePath,
@@ -89,7 +94,12 @@ public static class QemuCommandBuilder
             args.Add("-cpu");
             if (vm.Cpu.CpuFlags.Count > 0)
             {
-                args.Add($"{cpuModel},{string.Join(",", vm.Cpu.CpuFlags.Select(SanitizeArgumentValue))}");
+                var flags = vm.Cpu.CpuFlags.Where(f => !string.IsNullOrWhiteSpace(f)).ToList();
+                foreach (var flag in flags)
+                {
+                    RequireSafeToken(flag, "CPU flag");
+                }
+                args.Add(flags.Count > 0 ? $"{cpuModel},{string.Join(",", flags)}" : cpuModel);
             }
             else
             {
@@ -117,7 +127,7 @@ public static class QemuCommandBuilder
         args.Add($"{Math.Max(64, vm.Memory.MemoryMiB)}M");
 
         if (vm.Memory.EnableBallooning &&
-            (capabilities is null || capabilities.SupportsDevice("virtio-balloon-pci")) &&
+            DeviceSupported(capabilities, "virtio-balloon-pci") &&
             vm.Architecture is VmArchitecture.X86_64 or VmArchitecture.Aarch64)
         {
             args.Add("-device");
@@ -159,28 +169,40 @@ public static class QemuCommandBuilder
         // 7. TPM 2.0 (§24)
         if (vm.Security.EnableTpm2 && (!string.IsNullOrWhiteSpace(endpoints.TpmSocketPath) || endpoints.TpmEmulatorPort is > 0))
         {
-            args.Add("-chardev");
-            if (!string.IsNullOrWhiteSpace(endpoints.TpmSocketPath))
-            {
-                args.Add($"socket,id=chrtpm,path={EscapeQemuCommaValue(endpoints.TpmSocketPath)}");
-            }
-            else
-            {
-                args.Add($"socket,id=chrtpm,host=127.0.0.1,port={endpoints.TpmEmulatorPort!.Value}");
-            }
-            args.Add("-tpmdev");
-            args.Add("emulator,id=tpm0,chardev=chrtpm");
-            args.Add("-device");
             var tpmDevice = string.IsNullOrWhiteSpace(vm.Security.TpmDeviceModel)
                 ? (vm.Architecture == VmArchitecture.Aarch64 ? "tpm-tis-device" : "tpm-crb")
                 : vm.Security.TpmDeviceModel;
-            args.Add($"{tpmDevice},tpmdev=tpm0");
+            RequireSafeToken(tpmDevice, "TPM device model");
+            var tpmAllowed = capabilities is null
+                ? vm.Architecture is VmArchitecture.X86_64 or VmArchitecture.I386 or VmArchitecture.Aarch64
+                : DeviceSupported(capabilities, tpmDevice);
+            if (tpmAllowed)
+            {
+                args.Add("-chardev");
+                if (!string.IsNullOrWhiteSpace(endpoints.TpmSocketPath))
+                {
+                    args.Add($"socket,id=chrtpm,path={EscapeQemuCommaValue(endpoints.TpmSocketPath)}");
+                }
+                else
+                {
+                    args.Add($"socket,id=chrtpm,host=127.0.0.1,port={endpoints.TpmEmulatorPort!.Value}");
+                }
+                args.Add("-tpmdev");
+                args.Add("emulator,id=tpm0,chardev=chrtpm");
+                args.Add("-device");
+                args.Add($"{tpmDevice},tpmdev=tpm0");
+            }
         }
 
         // 8. USB Controller & Input (§31, §35)
         var isMac99 = vm.Architecture == VmArchitecture.Ppc64 ||
             string.Equals(machineType, "mac99", StringComparison.OrdinalIgnoreCase);
         var hasUsbController = false;
+        if (!string.IsNullOrWhiteSpace(vm.Usb.ControllerModel) &&
+            !string.Equals(vm.Usb.ControllerModel, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            RequireSafeToken(vm.Usb.ControllerModel, "USB controller model");
+        }
         if (isMac99)
         {
             // Apple mac99 includes a built-in pci-ohci controller with QEMU USB Keyboard (Port 1) and Mouse (Port 2)
@@ -190,8 +212,9 @@ public static class QemuCommandBuilder
         }
         else if (!string.IsNullOrWhiteSpace(vm.Usb.ControllerModel) &&
             !string.Equals(vm.Usb.ControllerModel, "none", StringComparison.OrdinalIgnoreCase) &&
-            (capabilities is null || capabilities.SupportsDevice(vm.Usb.ControllerModel)))
+            DeviceSupported(capabilities, vm.Usb.ControllerModel))
         {
+            RequireSafeToken(vm.Usb.ControllerModel, "USB controller model");
             args.Add("-device");
             args.Add($"{vm.Usb.ControllerModel},id=usb0");
             hasUsbController = true;
@@ -204,17 +227,17 @@ public static class QemuCommandBuilder
 
         if (hasUsbController)
         {
-            if (vm.Input.EnableUsbTablet && (capabilities is null || capabilities.SupportsDevice("usb-tablet")))
+            if (vm.Input.EnableUsbTablet && DeviceSupported(capabilities, "usb-tablet"))
             {
                 args.Add("-device");
                 args.Add("usb-tablet,id=input-tablet0");
             }
-            if (!isMac99 && vm.Input.EnableUsbKeyboard && (capabilities is null || capabilities.SupportsDevice("usb-kbd")))
+            if (!isMac99 && vm.Input.EnableUsbKeyboard && DeviceSupported(capabilities, "usb-kbd"))
             {
                 args.Add("-device");
                 args.Add("usb-kbd,id=input-kbd0");
             }
-            if (!isMac99 && vm.Input.EnableUsbMouse && (capabilities is null || capabilities.SupportsDevice("usb-mouse")))
+            if (!isMac99 && vm.Input.EnableUsbMouse && DeviceSupported(capabilities, "usb-mouse"))
             {
                 args.Add("-device");
                 args.Add("usb-mouse,id=input-mouse0");
@@ -224,8 +247,10 @@ public static class QemuCommandBuilder
             {
                 if (!string.IsNullOrWhiteSpace(usbDev.VendorId) && !string.IsNullOrWhiteSpace(usbDev.ProductId))
                 {
+                    var vendorId = NormalizeUsbId(usbDev.VendorId, "USB vendor id");
+                    var productId = NormalizeUsbId(usbDev.ProductId, "USB product id");
                     args.Add("-device");
-                    args.Add($"usb-host,vendorid={usbDev.VendorId},productid={usbDev.ProductId}");
+                    args.Add($"usb-host,vendorid={vendorId},productid={productId}");
                 }
             }
         }
@@ -245,7 +270,7 @@ public static class QemuCommandBuilder
         // 13. QEMU Guest Agent channel (§36)
         if (vm.Integration.EnableGuestAgent &&
             endpoints.GuestAgentPort is > 0 &&
-            (capabilities is null || capabilities.SupportsDevice("virtio-serial-pci")))
+            DeviceSupported(capabilities, "virtio-serial-pci"))
         {
             args.Add("-chardev");
             args.Add($"socket,id=qga0,host=127.0.0.1,port={endpoints.GuestAgentPort.Value},server=on,wait=off");
@@ -264,9 +289,26 @@ public static class QemuCommandBuilder
             args.Add("chardev:charserial0");
         }
 
-        // 15. QMP Control Socket — Localhost Only (§9, §10)
-        args.Add("-qmp");
-        args.Add($"tcp:127.0.0.1:{endpoints.QmpPort},server=on,wait=off");
+        // 15. QMP Control Socket - named pipe preferred, loopback TCP fallback
+        if (!string.IsNullOrWhiteSpace(endpoints.QmpPipeName))
+        {
+            var pipeName = Path.GetFileName(endpoints.QmpPipeName.Trim());
+            if (string.IsNullOrWhiteSpace(pipeName) ||
+                pipeName.Any(c => c is ',' or '=' or ':' or '\\' or '/' || char.IsWhiteSpace(c) || char.IsControl(c)))
+            {
+                throw new ArgumentException(
+                    $"Invalid QMP pipe name '{endpoints.QmpPipeName}': a bare pipe name without path separators, comma, equals, colon, whitespace, or control characters is required.", nameof(endpoints));
+            }
+            args.Add("-chardev");
+            args.Add($"pipe,id=qmp0,path={pipeName}");
+            args.Add("-object");
+            args.Add("monitor-qmp,chardev=qmp0,id=mon0");
+        }
+        else
+        {
+            args.Add("-qmp");
+            args.Add($"tcp:127.0.0.1:{endpoints.QmpPort},server=on,wait=off");
+        }
 
         // 16. Direct Kernel Boot & Developer Options (§51)
         if (!string.IsNullOrWhiteSpace(vm.Boot.DirectKernelPath))
@@ -292,13 +334,14 @@ public static class QemuCommandBuilder
             args.Add("-S");
         }
 
-        if (vm.Developer.EnableGdbStub && vm.Developer.GdbPort > 0)
+        if (vm.Security.EnableGdbStub && vm.Developer.GdbPort > 0)
         {
             args.Add("-gdb");
             args.Add($"tcp:127.0.0.1:{vm.Developer.GdbPort}");
         }
 
         // 17. Raw QEMU Escape Hatch (§18)
+        ValidateAdvancedArgsOrThrow(vm.AdvancedQemuArgs, args);
         foreach (var rawArg in vm.AdvancedQemuArgs)
         {
             if (!string.IsNullOrWhiteSpace(rawArg))
@@ -336,7 +379,10 @@ public static class QemuCommandBuilder
             ? AllocateFreeLoopbackPort()
             : null;
 
-        return new QemuRuntimeEndpoints(qmpPort, vncPort, serialPort, qgaPort, tpmPort);
+        return new QemuRuntimeEndpoints(qmpPort, vncPort, serialPort, qgaPort, tpmPort)
+        {
+            QmpPipeName = $"winqemu-qmp-{Guid.NewGuid():N}"
+        };
     }
 
     public static int AllocateFreeLoopbackPort()
@@ -424,36 +470,59 @@ public static class QemuCommandBuilder
                 fileName.Contains("secboot", StringComparison.OrdinalIgnoreCase));
     }
 
+    public static string PredictAccelerator(
+        VirtualMachine vm,
+        QemuTargetCapabilities? capabilities,
+        bool isWhpxWorking)
+    {
+        ArgumentNullException.ThrowIfNull(vm);
+        return ResolveAccelerator(vm, capabilities, isWhpxWorking, null);
+    }
+
     private static string ResolveAccelerator(
         VirtualMachine vm,
         QemuTargetCapabilities? capabilities,
         bool isWhpxWorking,
         VmAcceleratorMode? acceleratorOverride = null)
     {
-        if (!vm.Architecture.SupportsWhpxOnX64Host())
-        {
-            return "tcg";
-        }
-
         var effectiveMode = acceleratorOverride ?? vm.Accelerator;
+        bool archSupportsWhpx = vm.Architecture.SupportsWhpxOnX64Host();
         bool binarySupportsWhpx = capabilities is not null
             ? capabilities.SupportsAccelerator("whpx")
             : vm.Architecture == VmArchitecture.X86_64;
+        bool whpxUsable = archSupportsWhpx && isWhpxWorking && binarySupportsWhpx;
+
+        if (effectiveMode == VmAcceleratorMode.Whpx && !whpxUsable)
+        {
+            var reason = !archSupportsWhpx
+                ? "this guest architecture does not support WHPX on an x64 host"
+                : !binarySupportsWhpx
+                    ? "the selected QEMU binary does not list the whpx accelerator"
+                    : "the WHPX smoke probe is not working";
+            throw new InvalidOperationException(
+                $"WHPX requested but unavailable: {reason}; running explicitly-requested WHPX would fail; choose Auto/TCG instead.");
+        }
+
         return effectiveMode switch
         {
-            VmAcceleratorMode.Whpx when isWhpxWorking && binarySupportsWhpx => "whpx",
-            VmAcceleratorMode.Auto when isWhpxWorking && binarySupportsWhpx => "whpx",
+            VmAcceleratorMode.Whpx when whpxUsable => "whpx",
+            VmAcceleratorMode.Auto when whpxUsable => "whpx",
             _ => "tcg"
         };
     }
 
     private static string ResolveMachineType(VirtualMachine vm, QemuTargetCapabilities? capabilities)
     {
+        if (!string.IsNullOrWhiteSpace(vm.Machine.MachineType))
+        {
+            RequireSafeToken(vm.Machine.MachineType, "machine type");
+        }
+
         var requested = string.IsNullOrWhiteSpace(vm.Machine.MachineType)
             ? GetDefaultMachineForArch(vm.Architecture)
             : vm.Machine.MachineType;
 
-        if (capabilities is not null && !capabilities.SupportsMachine(requested))
+        if (capabilities is not null && !MachineSupported(capabilities, requested))
         {
             return GetDefaultMachineForArch(vm.Architecture);
         }
@@ -480,15 +549,25 @@ public static class QemuCommandBuilder
         QemuTargetCapabilities? capabilities)
     {
         var model = vm.Cpu.CpuModel;
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            RequireSafeToken(model, "CPU model");
+        }
+
         if (string.IsNullOrWhiteSpace(model))
         {
-            model = vm.Architecture switch
-            {
-                VmArchitecture.Aarch64 => "cortex-a72",
-                VmArchitecture.Riscv64 => "rv64",
-                VmArchitecture.Ppc64 => "970fx",
-                _ => "max"
-            };
+            model = GetDefaultCpuModelForArch(vm.Architecture);
+        }
+        else if (string.Equals(model, "host", StringComparison.OrdinalIgnoreCase) && activeAccel != "whpx")
+        {
+            throw new ArgumentException(
+                "CPU model 'host' is only valid with WHPX acceleration on a matching host; choose a concrete CPU model such as 'max' for TCG or cross-architecture guests.", nameof(vm));
+        }
+        else if (capabilities is not null &&
+                 !string.Equals(model, "host", StringComparison.OrdinalIgnoreCase) &&
+                 !CpuSupported(capabilities, model))
+        {
+            model = GetDefaultCpuModelForArch(vm.Architecture);
         }
 
         if (activeAccel == "whpx" &&
@@ -503,6 +582,14 @@ public static class QemuCommandBuilder
         return model;
     }
 
+    private static string GetDefaultCpuModelForArch(VmArchitecture arch) => arch switch
+    {
+        VmArchitecture.Aarch64 => "cortex-a72",
+        VmArchitecture.Riscv64 => "rv64",
+        VmArchitecture.Ppc64 => "970fx",
+        _ => "max"
+    };
+
     private static void AppendStorageArguments(
         List<string> args,
         VirtualMachine vm,
@@ -511,11 +598,13 @@ public static class QemuCommandBuilder
     {
         var needsVirtioScsiController = vm.Storage.Any(d =>
             string.Equals(d.Bus, "virtio-scsi", StringComparison.OrdinalIgnoreCase));
+        var scsiControllerEmitted = false;
 
-        if (needsVirtioScsiController && (capabilities is null || capabilities.SupportsDevice("virtio-scsi-pci")))
+        if (needsVirtioScsiController && DeviceSupported(capabilities, "virtio-scsi-pci"))
         {
             args.Add("-device");
             args.Add("virtio-scsi-pci,id=scsi0");
+            scsiControllerEmitted = true;
         }
 
         // Compute bootindex based on vm.Boot.BootOrder ("cdrom", "disk", "network")
@@ -553,19 +642,30 @@ public static class QemuCommandBuilder
                 args.Add(driveSpec.ToString());
 
                 args.Add("-device");
-                if (vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64)
+                if (vm.Architecture == VmArchitecture.S390x)
                 {
-                    if (!needsVirtioScsiController)
+                    args.Add($"virtio-blk-ccw,drive={driveId},id=dev-{driveId},bootindex={bootIndex}");
+                }
+                else if (vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64)
+                {
+                    if (DeviceSupported(capabilities, "virtio-scsi-pci"))
                     {
-                        args.Insert(args.Count - 1, "-device");
-                        args.Insert(args.Count - 1, "virtio-scsi-pci,id=scsi0");
-                        needsVirtioScsiController = true;
+                        if (!scsiControllerEmitted)
+                        {
+                            args.Insert(args.Count - 1, "-device");
+                            args.Insert(args.Count - 1, "virtio-scsi-pci,id=scsi0");
+                            scsiControllerEmitted = true;
+                        }
+                        args.Add($"scsi-cd,drive={driveId},id=dev-{driveId},bootindex={bootIndex}");
                     }
-                    args.Add($"scsi-cd,drive={driveId},id=dev-{driveId},bootindex={bootIndex}");
+                    else
+                    {
+                        args.Add($"ide-cd,drive={driveId},id=dev-{driveId},bootindex={bootIndex}");
+                    }
                 }
                 else
                 {
-                    var busAttr = isQ35 ? $",bus=ide.{ahciBusIndex++}" : string.Empty;
+                    var busAttr = NextAhciBusAttribute(isQ35, ref ahciBusIndex);
                     args.Add($"ide-cd,drive={driveId},id=dev-{driveId}{busAttr},bootindex={bootIndex}");
                 }
                 continue;
@@ -573,32 +673,77 @@ public static class QemuCommandBuilder
 
             diskIndex++;
             var diskBootIdx = (dev.IsBootDrive ? diskOrderBase : diskOrderBase + 5) + diskIndex;
-            var format = string.IsNullOrWhiteSpace(dev.Format) ? "qcow2" : dev.Format.ToLowerInvariant();
-            var cache = string.IsNullOrWhiteSpace(dev.CacheMode) ? "writeback" : dev.CacheMode.ToLowerInvariant();
+            var format = RequireAllowedDriveValue(
+                string.IsNullOrWhiteSpace(dev.Format) ? "qcow2" : dev.Format.Trim().ToLowerInvariant(),
+                dev.Format,
+                "storage drive Format",
+                ["qcow2", "raw", "vhd", "vhdx", "vmdk"]);
+            var cache = RequireAllowedDriveValue(
+                string.IsNullOrWhiteSpace(dev.CacheMode) ? "writeback" : dev.CacheMode.Trim().ToLowerInvariant(),
+                dev.CacheMode,
+                "storage drive CacheMode",
+                ["writeback", "writethrough", "none", "directsync", "unsafe"]);
+            var discard = RequireAllowedDriveValue(
+                string.IsNullOrWhiteSpace(dev.Discard) ? "unmap" : dev.Discard.Trim().ToLowerInvariant(),
+                dev.Discard,
+                "storage drive Discard",
+                ["unmap", "ignore"]);
 
             args.Add("-drive");
-            args.Add($"if=none,id={driveId},file={EscapeQemuCommaValue(dev.Path)},format={format},cache={cache},discard={(string.IsNullOrWhiteSpace(dev.Discard) ? "unmap" : dev.Discard)}");
+            args.Add($"if=none,id={driveId},file={EscapeQemuCommaValue(dev.Path)},format={EscapeQemuCommaValue(format)},cache={EscapeQemuCommaValue(cache)},discard={EscapeQemuCommaValue(discard)}");
 
             var bus = dev.Bus?.ToLowerInvariant() ?? "virtio-blk";
+            var defaultBlkDev = vm.Architecture == VmArchitecture.S390x ? "virtio-blk-ccw" : "virtio-blk-pci";
             args.Add("-device");
-            switch (bus)
+            if (vm.Architecture == VmArchitecture.S390x)
+            {
+                args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+            }
+            else switch (bus)
             {
                 case "virtio-scsi":
-                    args.Add($"scsi-hd,drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    if (scsiControllerEmitted)
+                    {
+                        args.Add($"scsi-hd,drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
+                    else
+                    {
+                        args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
                     break;
                 case "nvme":
-                    args.Add($"nvme,drive={driveId},serial=nvme{diskIndex},id=dev-{driveId},bootindex={diskBootIdx}");
+                    if (DeviceSupported(capabilities, "nvme"))
+                    {
+                        args.Add($"nvme,drive={driveId},serial=nvme{diskIndex},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
+                    else
+                    {
+                        args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
                     break;
                 case "sata" or "ide":
-                    var ahciAttr = isQ35 ? $",bus=ide.{ahciBusIndex++}" : string.Empty;
-                    args.Add($"ide-hd,drive={driveId},id=dev-{driveId}{ahciAttr},bootindex={diskBootIdx}");
+                    if (DeviceSupported(capabilities, "ide-hd"))
+                    {
+                        var ahciAttr = NextAhciBusAttribute(isQ35, ref ahciBusIndex);
+                        args.Add($"ide-hd,drive={driveId},id=dev-{driveId}{ahciAttr},bootindex={diskBootIdx}");
+                    }
+                    else
+                    {
+                        args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
                     break;
                 case "usb-storage":
-                    args.Add($"usb-storage,drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    if (DeviceSupported(capabilities, "usb-storage"))
+                    {
+                        args.Add($"usb-storage,drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
+                    else
+                    {
+                        args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    }
                     break;
                 default:
-                    var blkDev = vm.Architecture == VmArchitecture.S390x ? "virtio-blk-ccw" : "virtio-blk-pci";
-                    args.Add($"{blkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
+                    args.Add($"{defaultBlkDev},drive={driveId},id=dev-{driveId},bootindex={diskBootIdx}");
                     break;
             }
         }
@@ -611,18 +756,30 @@ public static class QemuCommandBuilder
             args.Add("-drive");
             args.Add($"if=none,id=seediso0,media=cdrom,readonly=on,file={EscapeQemuCommaValue(vm.Integration.UnattendedInstall.GeneratedSeedMediaPath)},format=raw");
             args.Add("-device");
-            if (vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64)
+            if (vm.Architecture == VmArchitecture.S390x)
             {
-                if (!needsVirtioScsiController)
+                args.Add("virtio-blk-ccw,drive=seediso0,id=dev-seediso0");
+            }
+            else if (vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64)
+            {
+                if (DeviceSupported(capabilities, "virtio-scsi-pci"))
                 {
-                    args.Insert(args.Count - 1, "-device");
-                    args.Insert(args.Count - 1, "virtio-scsi-pci,id=scsi0");
+                    if (!scsiControllerEmitted)
+                    {
+                        args.Insert(args.Count - 1, "-device");
+                        args.Insert(args.Count - 1, "virtio-scsi-pci,id=scsi0");
+                        scsiControllerEmitted = true;
+                    }
+                    args.Add("scsi-cd,drive=seediso0,id=dev-seediso0");
                 }
-                args.Add("scsi-cd,drive=seediso0,id=dev-seediso0");
+                else
+                {
+                    args.Add("ide-cd,drive=seediso0,id=dev-seediso0");
+                }
             }
             else
             {
-                var seedBusAttr = isQ35 ? $",bus=ide.{ahciBusIndex++}" : string.Empty;
+                var seedBusAttr = NextAhciBusAttribute(isQ35, ref ahciBusIndex);
                 args.Add($"ide-cd,drive=seediso0,id=dev-seediso0{seedBusAttr}");
             }
         }
@@ -656,16 +813,32 @@ public static class QemuCommandBuilder
         {
             var nic = vm.Network[i];
             var netId = $"net{i}";
-            var model = string.IsNullOrWhiteSpace(nic.Model) ? "virtio-net-pci" : nic.Model;
-            if (capabilities is not null && !capabilities.SupportsDevice(model))
+            if (!string.IsNullOrWhiteSpace(nic.Model))
             {
-                model = vm.Architecture == VmArchitecture.Ppc64 ? "sungem" : "e1000";
+                RequireSafeToken(nic.Model, "NIC model");
+            }
+            var model = string.IsNullOrWhiteSpace(nic.Model)
+                ? (vm.Architecture == VmArchitecture.S390x ? "virtio-net-ccw" : "virtio-net-pci")
+                : nic.Model;
+            if (vm.Architecture == VmArchitecture.S390x &&
+                model is "virtio-net-pci" or "e1000" or "e1000e")
+            {
+                model = "virtio-net-ccw";
+            }
+            if (capabilities is not null && !DeviceSupported(capabilities, model))
+            {
+                model = vm.Architecture == VmArchitecture.Ppc64
+                    ? "sungem"
+                    : vm.Architecture == VmArchitecture.S390x
+                        ? "virtio-net-ccw"
+                        : "e1000";
             }
 
             if (nic.Mode == VmNetworkMode.TapBridged && !string.IsNullOrWhiteSpace(nic.TapInterfaceName))
             {
+                RequireSafeToken(nic.TapInterfaceName, "tap interface name");
                 args.Add("-netdev");
-                args.Add($"tap,id={netId},ifname={SanitizeArgumentValue(nic.TapInterfaceName)}");
+                args.Add($"tap,id={netId},ifname={nic.TapInterfaceName}");
             }
             else
             {
@@ -678,12 +851,14 @@ public static class QemuCommandBuilder
                 foreach (var rule in nic.PortForwards.Where(r => r.Enabled && r.HostPort is > 0 and <= 65535 && r.GuestPort is > 0 and <= 65535))
                 {
                     var proto = string.Equals(rule.Protocol, "udp", StringComparison.OrdinalIgnoreCase) ? "udp" : "tcp";
-                    // Bind only to 127.0.0.1 by default for security (§10, §27, §56)
+                    // Bind only to loopback for security; anything else is substituted with 127.0.0.1.
                     var rawBind = rule.HostBindAddress?.Trim();
-                    var bindAddr = string.IsNullOrWhiteSpace(rawBind) || rawBind is "0.0.0.0" or "*" or "::" or "[::]"
-                        ? "127.0.0.1"
-                        : SanitizeArgumentValue(rawBind);
-                    netdevSpec.Append($",hostfwd={proto}:{bindAddr}:{rule.HostPort}-:{rule.GuestPort}");
+                    var bindAddr = !string.IsNullOrWhiteSpace(rawBind) &&
+                                   IPAddress.TryParse(rawBind, out var bindIp) &&
+                                   IPAddress.IsLoopback(bindIp)
+                        ? bindIp.ToString()
+                        : "127.0.0.1";
+                    netdevSpec.Append($",hostfwd={proto}:{EscapeQemuCommaValue(bindAddr)}:{rule.HostPort}-:{rule.GuestPort}");
                 }
 
                 args.Add("-netdev");
@@ -691,7 +866,11 @@ public static class QemuCommandBuilder
             }
 
             args.Add("-device");
-            var macPart = !string.IsNullOrWhiteSpace(nic.MacAddress) ? $",mac={SanitizeArgumentValue(nic.MacAddress)}" : string.Empty;
+            if (!string.IsNullOrWhiteSpace(nic.MacAddress))
+            {
+                RequireValidMacAddress(nic.MacAddress, "NIC MAC address");
+            }
+            var macPart = !string.IsNullOrWhiteSpace(nic.MacAddress) ? $",mac={nic.MacAddress}" : string.Empty;
             var romPart = vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64
                 ? ",romfile="
                 : string.Empty;
@@ -708,7 +887,12 @@ public static class QemuCommandBuilder
         var gpu = vm.Graphics.GpuModel;
         if (!string.IsNullOrWhiteSpace(gpu) && !string.Equals(gpu, "none", StringComparison.OrdinalIgnoreCase))
         {
-            if (capabilities is not null && !capabilities.SupportsDevice(gpu) && gpu != "std" && gpu != "VGA")
+            RequireSafeToken(gpu, "GPU model");
+        }
+        if (!string.IsNullOrWhiteSpace(gpu) && !string.Equals(gpu, "none", StringComparison.OrdinalIgnoreCase) &&
+            vm.Architecture != VmArchitecture.S390x)
+        {
+            if (capabilities is not null && !DeviceSupported(capabilities, gpu) && gpu != "std" && gpu != "VGA")
             {
                 gpu = vm.Architecture is VmArchitecture.Aarch64 or VmArchitecture.Riscv64
                     ? "virtio-gpu-pci"
@@ -747,9 +931,23 @@ public static class QemuCommandBuilder
                 break;
 
             case VmDisplayTransport.QemuWindow:
-                var preferredGui = capabilities?.DisplayBackends.Contains("sdl", StringComparer.OrdinalIgnoreCase) == true
-                    ? "sdl"
-                    : "gtk";
+                string preferredGui;
+                if (capabilities is null)
+                {
+                    preferredGui = "gtk";
+                }
+                else if (capabilities.DisplayBackends.Contains("sdl", StringComparer.OrdinalIgnoreCase))
+                {
+                    preferredGui = "sdl";
+                }
+                else if (capabilities.DisplayBackends.Contains("gtk", StringComparer.OrdinalIgnoreCase))
+                {
+                    preferredGui = "gtk";
+                }
+                else
+                {
+                    preferredGui = "none";
+                }
                 args.Add("-display");
                 args.Add(preferredGui);
                 break;
@@ -780,7 +978,9 @@ public static class QemuCommandBuilder
             backend = "none";
         }
 
-        if (capabilities is not null && !capabilities.SupportsDevice(vm.Audio.DeviceModel))
+        RequireSafeToken(vm.Audio.DeviceModel, "audio device model");
+
+        if (!DeviceSupported(capabilities, vm.Audio.DeviceModel))
         {
             return;
         }
@@ -813,6 +1013,236 @@ public static class QemuCommandBuilder
     {
         var chars = id.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_').ToArray();
         return chars.Length == 0 ? "dev0" : new string(chars);
+    }
+
+    private static bool DeviceSupported(QemuTargetCapabilities? capabilities, string deviceName) =>
+        capabilities is null || (capabilities.Devices.Count > 0 && capabilities.SupportsDevice(deviceName));
+
+    private static bool MachineSupported(QemuTargetCapabilities? capabilities, string machineName) =>
+        capabilities is null || (capabilities.Machines.Count > 0 && capabilities.SupportsMachine(machineName));
+
+    private static bool CpuSupported(QemuTargetCapabilities? capabilities, string cpuModel) =>
+        capabilities is not null && capabilities.CpuModels.Count > 0 &&
+        capabilities.CpuModels.Contains(cpuModel, StringComparer.OrdinalIgnoreCase);
+
+    private static void RequireSafeToken(string value, string field)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            value.Any(c => c is ',' or '=' or ':' || char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            throw new ArgumentException(
+                $"Unsafe {field} value '{value}': value must be a single token and must not contain comma, equals, colon, whitespace, or control characters.");
+        }
+    }
+
+    private static void RequireValidMacAddress(string value, string field)
+    {
+        var hasForbidden = value.Any(c => c is ',' or '=' || char.IsWhiteSpace(c) || char.IsControl(c));
+        var separator = value.Contains(':') ? ':' : value.Contains('-') ? '-' : '\0';
+        var parts = separator == '\0' ? [] : value.Split(separator);
+        var valid = !hasForbidden &&
+                    parts.Length == 6 &&
+                    parts.All(p => p.Length == 2 && p.All(Uri.IsHexDigit));
+        if (!valid)
+        {
+            throw new ArgumentException(
+                $"Invalid {field} value '{value}': expected six hexadecimal octets separated by ':' or '-'.");
+        }
+    }
+
+    private static string NormalizeUsbId(string value, string field)
+    {
+        var trimmed = value?.Trim() ?? string.Empty;
+        RequireSafeToken(trimmed, field);
+        int parsed;
+        bool ok = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? int.TryParse(trimmed[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsed)
+            : int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed);
+        if (!ok || parsed is < 0 or > 65535)
+        {
+            throw new ArgumentException(
+                $"Invalid {field} value '{value}': expected a decimal or 0x-prefixed hexadecimal USB id in range 0-65535.");
+        }
+        return parsed.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string RequireAllowedDriveValue(
+        string normalizedValue,
+        string? originalValue,
+        string field,
+        IReadOnlyCollection<string> allowedValues)
+    {
+        if (!allowedValues.Contains(normalizedValue, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"Invalid {field} value '{originalValue ?? normalizedValue}': value must be one of {string.Join(", ", allowedValues)} and must not contain comma, equals, or whitespace.");
+        }
+        return normalizedValue;
+    }
+
+    private static string NextAhciBusAttribute(bool isQ35, ref int ahciBusIndex)
+    {
+        if (!isQ35)
+        {
+            return string.Empty;
+        }
+        if (ahciBusIndex > 5)
+        {
+            throw new InvalidOperationException(
+                $"Too many IDE/AHCI devices for q35: bus ide.{ahciBusIndex} exceeds the built-in AHCI range ide.0-ide.5; consolidate disks and CD-ROMs onto fewer IDE buses.");
+        }
+        return $",bus=ide.{ahciBusIndex++}";
+    }
+
+    private static void ValidateAdvancedArgsOrThrow(
+        IReadOnlyList<string> rawArgs,
+        IReadOnlyList<string>? structuredArgs = null)
+    {
+        ArgumentNullException.ThrowIfNull(rawArgs);
+
+        var tokens = new List<string>();
+        foreach (var entry in rawArgs)
+        {
+            if (!string.IsNullOrWhiteSpace(entry))
+            {
+                tokens.AddRange(TokenizeAdvancedArg(entry));
+            }
+        }
+
+        foreach (var token in tokens)
+        {
+            if (IsAdvancedOptionToken(token, "accel"))
+            {
+                throw new ArgumentException(
+                    $"Advanced QEMU argument '{token}' sets -accel, which conflicts with the structured Accelerator setting; configure acceleration in the VM settings instead of raw arguments.");
+            }
+
+            foreach (var singleton in new[] { "m", "machine", "bios", "kernel", "smp", "display", "vnc", "qmp", "chardev", "object", "gdb" })
+            {
+                if (IsAdvancedOptionToken(token, singleton))
+                {
+                    throw new ArgumentException(
+                        $"Advanced QEMU argument '{token}' duplicates the structured -{singleton} option already emitted by WinQemu; configure it via the structured VM settings instead.");
+                }
+            }
+        }
+
+        var structuredIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (structuredArgs is not null)
+        {
+            foreach (var structuredArg in structuredArgs)
+            {
+                foreach (var id in ExtractIds(structuredArg))
+                {
+                    structuredIds.Add(id);
+                }
+            }
+        }
+
+        var rawIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in tokens)
+        {
+            foreach (var id in ExtractIds(token))
+            {
+                if (structuredIds.Contains(id))
+                {
+                    throw new ArgumentException(
+                        $"Advanced QEMU argument '{token}' reuses id '{id}' already emitted by WinQemu structured options; choose a different id or remove the raw argument.");
+                }
+                if (!rawIds.Add(id))
+                {
+                    throw new ArgumentException(
+                        $"Advanced QEMU arguments reuse id '{id}' more than once; each raw argument id must be unique.");
+                }
+            }
+        }
+
+        var warnings = ValidateCustomArguments(rawArgs);
+        if (warnings.Count > 0)
+        {
+            throw new ArgumentException(
+                $"Invalid advanced QEMU arguments: {string.Join(" ", warnings)}");
+        }
+    }
+
+    private static bool IsAdvancedOptionToken(string token, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(token) || !token.StartsWith('-'))
+        {
+            return false;
+        }
+        var stripped = token.StartsWith("--", StringComparison.Ordinal) ? token[2..] : token[1..];
+        if (string.IsNullOrWhiteSpace(stripped))
+        {
+            return false;
+        }
+        var namePart = stripped.Split('=')[0];
+        return string.Equals(namePart, optionName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<string> TokenizeAdvancedArg(string entry)
+    {
+        var tokens = new List<string>();
+        var current = new StringBuilder();
+        var inQuotes = false;
+        var hasToken = false;
+        foreach (var ch in entry)
+        {
+            if (ch == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+                continue;
+            }
+            if (!inQuotes && char.IsWhiteSpace(ch))
+            {
+                if (hasToken)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                    hasToken = false;
+                }
+                continue;
+            }
+            current.Append(ch);
+            hasToken = true;
+        }
+        if (hasToken)
+        {
+            tokens.Add(current.ToString());
+        }
+        return tokens;
+    }
+
+    private static IEnumerable<string> ExtractIds(string token)
+    {
+        var index = 0;
+        while (index < token.Length)
+        {
+            var hit = token.IndexOf("id=", index, StringComparison.OrdinalIgnoreCase);
+            if (hit < 0)
+            {
+                yield break;
+            }
+            if (hit == 0 || token[hit - 1] is ',' or ' ')
+            {
+                var start = hit + 3;
+                var end = start;
+                while (end < token.Length && token[end] is not (',' or ' ' or '\t'))
+                {
+                    end++;
+                }
+                if (end > start)
+                {
+                    yield return token[start..end];
+                }
+                index = end;
+            }
+            else
+            {
+                index = hit + 3;
+            }
+        }
     }
 
     private static string QuoteIfNeeded(string arg)
