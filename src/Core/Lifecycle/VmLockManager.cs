@@ -15,6 +15,10 @@ public sealed class VmProcessLockRecord
     public int? SerialPort { get; set; }
     public string ActiveAccelerator { get; set; } = "tcg";
     public DateTimeOffset AcquiredAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public int? OwnerPid { get; set; }
+    public DateTimeOffset? OwnerStartTimeUtc { get; set; }
+    public int? SwtpmPid { get; set; }
+    public int? SwtpmPort { get; set; }
 }
 
 public sealed class VmExclusiveLockHandle : IAsyncDisposable, IDisposable
@@ -192,6 +196,70 @@ public static class VmLockManager
         catch
         {
         }
+    }
+
+    public static async Task<VmExclusiveLockHandle?> TryAcquireLockForAdoptionAsync(
+        string vmDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vmDirectory);
+        cancellationToken.ThrowIfCancellationRequested();
+        VmDirectoryLayout.EnsureStructure(vmDirectory);
+        var lockPath = VmDirectoryLayout.GetLockPath(vmDirectory);
+        try
+        {
+            var stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+            return new VmExclusiveLockHandle(vmDirectory, stream);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    public static bool IsProcessAliveWithStartTime(int processId, DateTimeOffset? startTimeUtc)
+    {
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            if (process.HasExited)
+            {
+                return false;
+            }
+
+            if (startTimeUtc is { } expected &&
+                Math.Abs((process.StartTime.ToUniversalTime() - expected.UtcDateTime).TotalSeconds) > 2)
+            {
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsMatchingOwnerAlive(VmProcessLockRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        if (record.OwnerPid is not int ownerPid || ownerPid <= 0)
+        {
+            return false;
+        }
+
+        if (ownerPid == Environment.ProcessId)
+        {
+            return false;
+        }
+
+        return IsProcessAliveWithStartTime(ownerPid, record.OwnerStartTimeUtc);
     }
 
     public static bool IsMatchingQemuProcessAlive(VmProcessLockRecord record)

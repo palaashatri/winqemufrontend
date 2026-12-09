@@ -91,7 +91,7 @@ public sealed class VmStateMachine
     {
         if (string.IsNullOrWhiteSpace(qmpStatus))
         {
-            return State;
+            return VmState.Running;
         }
 
         return qmpStatus.Trim().ToLowerInvariant() switch
@@ -101,7 +101,7 @@ public sealed class VmStateMachine
             "suspended" => VmState.Suspended,
             "shutdown" => VmState.ShuttingDown,
             "internal-error" or "io-error" or "guest-panicked" or "watchdog" => VmState.Crashed,
-            _ => State
+            _ => VmState.Running
         };
     }
 
@@ -128,18 +128,29 @@ public sealed class VmStateMachine
             (VmState.Unavailable, VmState.Starting) => true,
             (VmState.Starting, VmState.Running) => true,
             (VmState.Starting, VmState.Paused) => true,
+            (VmState.Starting, VmState.Suspended) => true,
+            (VmState.Starting, VmState.ShuttingDown) => true,
             (VmState.Starting, VmState.Stopping) => true,
             (VmState.Running, VmState.Paused) => true,
             (VmState.Running, VmState.Suspended) => true,
             (VmState.Running, VmState.ShuttingDown) => true,
             (VmState.Running, VmState.Stopping) => true,
             (VmState.Paused, VmState.Running) => true,
+            (VmState.Paused, VmState.Suspended) => true,
             (VmState.Paused, VmState.ShuttingDown) => true,
             (VmState.Paused, VmState.Stopping) => true,
             (VmState.Suspended, VmState.Running) => true,
+            (VmState.Suspended, VmState.Paused) => true,
+            (VmState.Suspended, VmState.ShuttingDown) => true,
             (VmState.Suspended, VmState.Stopping) => true,
+            (VmState.ShuttingDown, VmState.Paused) => true,
+            (VmState.ShuttingDown, VmState.Suspended) => true,
             (VmState.ShuttingDown, VmState.Stopping) => true,
             (VmState.ShuttingDown, VmState.Running) => true,
+            (VmState.Crashed, VmState.Stopping) => true,
+            (VmState.Crashed, VmState.ShuttingDown) => true,
+            (VmState.Stopping, VmState.Running) => true,
+            (VmState.Stopping, VmState.Paused) => true,
             _ => false
         };
     }

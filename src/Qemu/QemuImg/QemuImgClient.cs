@@ -24,6 +24,10 @@ public sealed record QemuImgSnapshotEntry(
 /// </summary>
 public sealed class QemuImgClient
 {
+    private static readonly TimeSpan InfoTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan CreateTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan LongRunningTimeout = TimeSpan.FromMinutes(30);
     private readonly string _qemuImgPath;
 
     public QemuImgClient(string qemuImgPath)
@@ -65,7 +69,45 @@ public sealed class QemuImgClient
             args.Add(sizeBytes.ToString());
         }
 
-        await RunQemuImgAsync(args, cancellationToken).ConfigureAwait(false);
+        await RunQemuImgAsync(args, cancellationToken, CreateTimeout).ConfigureAwait(false);
+    }
+
+    public async Task<string?> GetBackingFileAsync(string imagePath, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
+        var inspection = await InspectAsync(imagePath, cancellationToken).ConfigureAwait(false);
+        var backing = inspection.BackingFilePath;
+        if (string.IsNullOrWhiteSpace(backing))
+        {
+            return null;
+        }
+
+        if (Path.IsPathFullyQualified(backing))
+        {
+            return Path.GetFullPath(backing);
+        }
+
+        var imageDir = Path.GetDirectoryName(Path.GetFullPath(imagePath))!;
+        return Path.GetFullPath(Path.Combine(imageDir, backing));
+    }
+
+    public async Task RebaseToBackingFileAsync(
+        string imagePath,
+        string newBackingPath,
+        string? backingFormat = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(imagePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newBackingPath);
+        var args = new List<string> { "rebase", "-u", "-b", Path.GetFullPath(newBackingPath) };
+        if (!string.IsNullOrWhiteSpace(backingFormat))
+        {
+            args.Add("-F");
+            args.Add(backingFormat.ToLowerInvariant());
+        }
+
+        args.Add(Path.GetFullPath(imagePath));
+        await RunQemuImgAsync(args, cancellationToken, LongRunningTimeout).ConfigureAwait(false);
     }
 
     public async Task<DiskImageInspection> InspectAsync(
@@ -80,7 +122,7 @@ public sealed class QemuImgClient
 
         var output = await RunQemuImgAsync(
             ["info", "--output=json", Path.GetFullPath(filePath)],
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, InfoTimeout).ConfigureAwait(false);
 
         var obj = JsonNode.Parse(output) as JsonObject
             ?? throw new InvalidDataException("qemu-img returned invalid JSON output.");
@@ -132,7 +174,7 @@ public sealed class QemuImgClient
 
         await RunQemuImgAsync(
             ["resize", Path.GetFullPath(filePath), newSizeBytes.ToString()],
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, LongRunningTimeout).ConfigureAwait(false);
     }
 
     public async Task ConvertAsync(
@@ -162,7 +204,7 @@ public sealed class QemuImgClient
         args.Add(Path.GetFullPath(sourcePath));
         args.Add(Path.GetFullPath(destinationPath));
 
-        await RunQemuImgAsync(args, cancellationToken).ConfigureAwait(false);
+        await RunQemuImgAsync(args, cancellationToken, LongRunningTimeout).ConfigureAwait(false);
     }
 
     public async Task<(bool IsHealthy, string Summary)> CheckAsync(
@@ -172,7 +214,7 @@ public sealed class QemuImgClient
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         try
         {
-            var output = await RunQemuImgAsync(["check", Path.GetFullPath(filePath)], cancellationToken)
+            var output = await RunQemuImgAsync(["check", Path.GetFullPath(filePath)], cancellationToken, CheckTimeout)
                 .ConfigureAwait(false);
             return (true, string.IsNullOrWhiteSpace(output) ? "No errors were found on the image." : output.Trim());
         }
@@ -183,15 +225,15 @@ public sealed class QemuImgClient
     }
 
     public Task CreateSnapshotAsync(string filePath, string snapshotTag, CancellationToken cancellationToken = default) =>
-        RunQemuImgAsync(["snapshot", "-c", snapshotTag, Path.GetFullPath(filePath)], cancellationToken);
+        RunQemuImgAsync(["snapshot", "-c", snapshotTag, Path.GetFullPath(filePath)], cancellationToken, LongRunningTimeout);
 
     public Task ApplySnapshotAsync(string filePath, string snapshotTag, CancellationToken cancellationToken = default) =>
-        RunQemuImgAsync(["snapshot", "-a", snapshotTag, Path.GetFullPath(filePath)], cancellationToken);
+        RunQemuImgAsync(["snapshot", "-a", snapshotTag, Path.GetFullPath(filePath)], cancellationToken, LongRunningTimeout);
 
     public Task DeleteSnapshotAsync(string filePath, string snapshotTag, CancellationToken cancellationToken = default) =>
-        RunQemuImgAsync(["snapshot", "-d", snapshotTag, Path.GetFullPath(filePath)], cancellationToken);
+        RunQemuImgAsync(["snapshot", "-d", snapshotTag, Path.GetFullPath(filePath)], cancellationToken, LongRunningTimeout);
 
-    private async Task<string> RunQemuImgAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
+    private async Task<string> RunQemuImgAsync(IReadOnlyList<string> args, CancellationToken cancellationToken, TimeSpan timeout)
     {
         if (!File.Exists(_qemuImgPath))
         {
@@ -211,21 +253,62 @@ public sealed class QemuImgClient
             psi.ArgumentList.Add(arg);
         }
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
         using var proc = Process.Start(psi)
             ?? throw new InvalidOperationException("Failed to start qemu-img process.");
 
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-        var stdout = await stdoutTask.ConfigureAwait(false);
-        var stderr = await stderrTask.ConfigureAwait(false);
-
-        if (proc.ExitCode != 0)
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
+        try
         {
-            throw new InvalidOperationException(
-                $"qemu-img exited with code {proc.ExitCode}: {(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim()}");
-        }
+            stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
 
-        return stdout;
+            if (proc.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"qemu-img exited with code {proc.ExitCode}: {(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim()}");
+            }
+
+            return stdout;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException($"qemu-img operation timed out after {timeout}.");
+        }
+        finally
+        {
+            if (!HasExitedSafe(proc))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                try
+                {
+                    using var killWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await proc.WaitForExitAsync(killWaitCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            if (stdoutTask is not null)
+            {
+                try { await stdoutTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            }
+
+            if (stderrTask is not null)
+            {
+                try { await stderrTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            }
+        }
+    }
+
+    private static bool HasExitedSafe(Process proc)
+    {
+        try { return proc.HasExited; } catch { return true; }
     }
 }

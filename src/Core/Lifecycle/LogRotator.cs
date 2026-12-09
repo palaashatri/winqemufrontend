@@ -14,6 +14,8 @@ public sealed partial class LogRotator : IDisposable
     private readonly Lock _sync = new();
     private StreamWriter? _writer;
     private long _currentLength;
+    private bool _writerDisabled;
+    private int _suppressedLogFailures;
 
     public LogRotator(string logFilePath, int maxFileSizeMiB = 10, int maxRotatedFiles = 5)
     {
@@ -22,11 +24,22 @@ public sealed partial class LogRotator : IDisposable
         _maxBytesPerFile = Math.Max(64 * 1024L, maxFileSizeMiB * 1024L * 1024L);
         _maxRotatedFiles = Math.Max(1, maxRotatedFiles);
 
-        Directory.CreateDirectory(Path.GetDirectoryName(_logFilePath)!);
-        OpenWriter();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_logFilePath)!);
+            OpenWriter();
+        }
+        catch
+        {
+            _writer = null;
+            _writerDisabled = true;
+            Interlocked.Increment(ref _suppressedLogFailures);
+        }
     }
 
     public string LogFilePath => _logFilePath;
+
+    public int SuppressedLogFailures => Volatile.Read(ref _suppressedLogFailures);
 
     public void AppendLine(string category, string message)
     {
@@ -35,25 +48,51 @@ public sealed partial class LogRotator : IDisposable
             return;
         }
 
-        var sanitized = RedactSecrets(message);
-        var line = $"[{DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm:ss.fff} UTC] [{category}] {sanitized}";
+        string line;
+        try
+        {
+            var sanitized = RedactSecrets(message);
+            line = $"[{DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm:ss.fff} UTC] [{category}] {sanitized}";
+        }
+        catch
+        {
+            Interlocked.Increment(ref _suppressedLogFailures);
+            return;
+        }
 
         lock (_sync)
         {
-            if (_writer is null)
+            if (_writerDisabled || _writer is null)
             {
+                Interlocked.Increment(ref _suppressedLogFailures);
                 return;
             }
 
-            var byteCount = Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
-            if (_currentLength + byteCount > _maxBytesPerFile)
+            try
             {
-                RotateLocked();
-            }
+                var byteCount = Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
+                if (_currentLength + byteCount > _maxBytesPerFile)
+                {
+                    RotateLocked();
+                }
 
-            _writer.WriteLine(line);
-            _writer.Flush();
-            _currentLength += byteCount;
+                if (_writerDisabled || _writer is null)
+                {
+                    Interlocked.Increment(ref _suppressedLogFailures);
+                    return;
+                }
+
+                _writer.WriteLine(line);
+                _writer.Flush();
+                _currentLength += byteCount;
+            }
+            catch
+            {
+                Interlocked.Increment(ref _suppressedLogFailures);
+                _writerDisabled = true;
+                try { _writer?.Dispose(); } catch { }
+                _writer = null;
+            }
         }
     }
 
@@ -90,8 +129,19 @@ public sealed partial class LogRotator : IDisposable
             return string.Empty;
         }
 
-        var result = AuthSchemeRegex().Replace(text, "$1 [REDACTED]");
-        result = PasswordRegex().Replace(result, "$1=[REDACTED]");
+        var result = JsonPasswordRegex().Replace(text, "\"password\":\"[REDACTED]\"");
+        // Heuristic for QEMU secret objects: a secret-object token carries data=<value>.
+        // When the line mentions "secret", redact data= values on that line.
+        if (result.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            result = SecretDataRegex().Replace(result, "data=[REDACTED]");
+        }
+
+        result = AuthSchemeRegex().Replace(result, "$1 [REDACTED]");
+        result = PasswordRegex().Replace(result, match =>
+            match.Value.Contains("[REDACTED]", StringComparison.Ordinal)
+                ? match.Value
+                : $"{match.Groups[1].Value}=[REDACTED]");
         result = TokenRegex().Replace(result, "$1=[REDACTED]");
         return result;
     }
@@ -135,14 +185,23 @@ public sealed partial class LogRotator : IDisposable
         {
         }
 
-        OpenWriter();
+        try
+        {
+            OpenWriter();
+        }
+        catch
+        {
+            _writer = null;
+            _writerDisabled = true;
+            Interlocked.Increment(ref _suppressedLogFailures);
+        }
     }
 
     public void Dispose()
     {
         lock (_sync)
         {
-            _writer?.Dispose();
+            try { _writer?.Dispose(); } catch { }
             _writer = null;
         }
     }
@@ -155,4 +214,10 @@ public sealed partial class LogRotator : IDisposable
 
     [GeneratedRegex(@"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}")]
     private static partial Regex AuthSchemeRegex();
+
+    [GeneratedRegex("(?i)\"password\"\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\"")]
+    private static partial Regex JsonPasswordRegex();
+
+    [GeneratedRegex(@"(?i)data=([^,\s\]]+)")]
+    private static partial Regex SecretDataRegex();
 }
