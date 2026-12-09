@@ -27,6 +27,7 @@ using WinQemu.Integration;
 using WinQemu.Native.GuestDisplay;
 using WinQemu.Networking;
 using WinQemu.Qemu.Acceleration;
+using WinQemu.Qemu.CommandBuilder;
 using WinQemu.Qemu.Processes;
 using WinQemu.Qemu.QemuImg;
 using WinQemu.Storage;
@@ -40,6 +41,16 @@ public sealed partial class MainWindow : Window
     private readonly MainViewModel _viewModel = new();
     private RfbVncClient? _embeddedVncClient;
     private WriteableBitmap? _embeddedBitmap;
+    private byte[]? _embeddedPresentBuffer;
+    private FramebufferUpdateEventArgs? _pendingEmbeddedFrame;
+    private int _embeddedPresentQueued;
+    private int _embeddedVncReconnectAttempts;
+    private int _embeddedVncReconnectInProgress;
+    private bool _embeddedVncDisconnected;
+    private int _lastEmbeddedGuestX;
+    private int _lastEmbeddedGuestY;
+    private string? _lastSentEmbeddedClipboardText;
+    private AppThemePreference? _qaTourSavedTheme;
     private ManagedVmSession? _activeConsoleSession;
     private CancellationTokenSource? _attachCts;
     private DispatcherTimer? _metricsTimer;
@@ -71,6 +82,7 @@ public sealed partial class MainWindow : Window
         WizardPresetCombo.SelectedIndex = 2; // Ubuntu default
 
         AppWindow.Closing += OnAppWindowClosing;
+        Closed += OnMainWindowClosed;
         Activated += OnWindowActivated;
         _ = InitializeUiAsync();
     }
@@ -84,6 +96,23 @@ public sealed partial class MainWindow : Window
             var remediation = ErrorTranslator.Translate(message);
             GlobalStatusText.Text = $"{remediation.Title}: {remediation.UserFriendlyExplanation}";
         });
+    }
+
+    // Issue #21: dispose the view model (and through it every VM session)
+    // when the main window has actually closed. Fires after the existing
+    // AppWindow.Closing close-policy flow has allowed the close.
+    private async void OnMainWindowClosed(object sender, WindowEventArgs e)
+    {
+        _metricsTimer?.Stop();
+        _attachCts?.Cancel();
+        try
+        {
+            await _viewModel.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"MainViewModel disposal failed on window close: {ex.Message}");
+        }
     }
 
     private void TryConfigureWindows11BackdropAndTitleBar()
@@ -129,18 +158,50 @@ public sealed partial class MainWindow : Window
 
     private async Task InitializeUiAsync()
     {
+        // Issue #44: --qa-tour is a DEBUG-only developer tool. In Release it
+        // is ignored entirely and no synthetic VMs are provisioned.
+        string? qaOutDir = null;
+        var qaTourIgnoredInRelease = false;
+#if DEBUG
         var args = App.LaunchArguments;
         var qaIdx = Array.FindIndex(args, a => string.Equals(a, "--qa-tour", StringComparison.OrdinalIgnoreCase));
-        var qaOutDir = (qaIdx >= 0 && qaIdx + 1 < args.Length) ? args[qaIdx + 1] : null;
+        qaOutDir = (qaIdx >= 0 && qaIdx + 1 < args.Length) ? args[qaIdx + 1] : null;
+        string? qaSavedStorageDir = null;
+#else
+        var releaseArgs = App.LaunchArguments;
+        qaTourIgnoredInRelease = Array.Exists(releaseArgs, a => string.Equals(a, "--qa-tour", StringComparison.OrdinalIgnoreCase));
+        if (qaTourIgnoredInRelease)
+        {
+            Debug.WriteLine("--qa-tour ignored in Release builds.");
+        }
+#endif
 
         try
         {
             await _viewModel.InitializeAsync();
             ApplyThemePreference(_viewModel.Settings.Theme);
+            if (qaTourIgnoredInRelease)
+            {
+                GlobalStatusText.Text = "--qa-tour is ignored in Release builds.";
+            }
+
+#if DEBUG
             if (!string.IsNullOrWhiteSpace(qaOutDir))
             {
+                // Throwaway in-memory storage override only: settings are
+                // never saved, and the real storage directory is restored
+                // after the tour.
+                qaSavedStorageDir = _viewModel.Settings.VmStorageDirectory;
+                _qaTourSavedTheme = _viewModel.Settings.Theme;
+                var qaStorageDir = Path.Combine(
+                    Path.GetTempPath(),
+                    $"winqemu-qa-tour-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}");
+                Directory.CreateDirectory(qaStorageDir);
+                _viewModel.Settings.VmStorageDirectory = qaStorageDir;
+                await _viewModel.ReloadVmLibraryAsync();
                 await _viewModel.ProvisionMultiArchShowcaseVmsAsync();
             }
+#endif
 
             RefreshTopStatusBanners();
             PopulateOsDownloadsView();
@@ -161,13 +222,43 @@ public sealed partial class MainWindow : Window
             _metricsTimer.Tick += OnMetricsTimerTick;
             _metricsTimer.Start();
 
+#if DEBUG
             if (!string.IsNullOrWhiteSpace(qaOutDir))
             {
-                await ExecuteAutomatedVisualAndFunctionalQaTourAsync(qaOutDir);
+                try
+                {
+                    await ExecuteAutomatedVisualAndFunctionalQaTourAsync(qaOutDir);
+                }
+                finally
+                {
+                    if (_qaTourSavedTheme is { } savedTheme)
+                    {
+                        ApplyThemePreference(savedTheme);
+                        _qaTourSavedTheme = null;
+                    }
+
+                    if (qaSavedStorageDir is not null)
+                    {
+                        _viewModel.Settings.VmStorageDirectory = qaSavedStorageDir;
+                    }
+                }
             }
+#endif
         }
         catch (Exception ex)
         {
+#if DEBUG
+            if (_qaTourSavedTheme is { } savedThemeForError)
+            {
+                ApplyThemePreference(savedThemeForError);
+                _qaTourSavedTheme = null;
+            }
+
+            if (qaSavedStorageDir is not null)
+            {
+                _viewModel.Settings.VmStorageDirectory = qaSavedStorageDir;
+            }
+#endif
             if (!string.IsNullOrWhiteSpace(qaOutDir))
             {
                 try
@@ -597,10 +688,10 @@ public sealed partial class MainWindow : Window
 
     private async void OnProvisionShowcaseClick(object sender, RoutedEventArgs e)
     {
-        GlobalStatusText.Text = "Provisioning bootable Linux, FreeBSD, Windows, and macOS VMs across all architectures...";
+        GlobalStatusText.Text = "Provisioning synthetic demo VMs (not real OS installs) across all architectures...";
         var created = await _viewModel.ProvisionMultiArchShowcaseVmsAsync();
         RefreshTopStatusBanners();
-        GlobalStatusText.Text = $"Ready — {created.Count} multi-architecture VMs available in library.";
+        GlobalStatusText.Text = $"Ready - {created.Count} synthetic demo VMs (not real OS installs) available in library.";
     }
 
     private async void OnCardPrimaryActionClick(object sender, RoutedEventArgs e)
@@ -677,6 +768,51 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task DetachEmbeddedVncClientAsync(RfbVncClient? client)
+    {
+        if (client is null)
+        {
+            return;
+        }
+
+        client.FrameUpdated -= OnEmbeddedVncFrameUpdated;
+        client.Disconnected -= OnEmbeddedVncDisconnected;
+        client.ServerClipboardReceived -= OnEmbeddedServerClipboardReceived;
+        if (ReferenceEquals(_embeddedVncClient, client))
+        {
+            _embeddedVncClient = null;
+        }
+
+        await client.DisposeAsync();
+    }
+
+    private void OnActiveSessionStateChanged(object? sender, VmStateTransitionEvent e)
+    {
+        DispatcherQueue.TryEnqueue(UpdateSerialConsoleConnectionText);
+    }
+
+    // Issue #39: only claim "Connected" when the session reports a live
+    // serial connection; otherwise say so honestly.
+    private void UpdateSerialConsoleConnectionText()
+    {
+        var session = _activeConsoleSession;
+        if (session is null)
+        {
+            return;
+        }
+
+        var history = session.GetSerialConsoleHistory();
+        var desired = !string.IsNullOrWhiteSpace(history)
+            ? history
+            : session.IsSerialConnected
+                ? $"[Connected to serial console for {session.Vm.Identity.Name}]\n"
+                : $"[Serial console not connected for {session.Vm.Identity.Name}; sent input is kept until it connects]\n";
+        if (!string.Equals(SerialConsoleOutputText.Text, desired, StringComparison.Ordinal))
+        {
+            SerialConsoleOutputText.Text = desired;
+        }
+    }
+
     private async Task AttachEmbeddedConsoleToCardAsync(VmCardItem card)
     {
         UpdateConsoleToolbarForSelectedVm(card);
@@ -688,21 +824,20 @@ public sealed partial class MainWindow : Window
         else
         {
             _attachCts?.Cancel();
-            if (_embeddedVncClient is not null)
-            {
-                _embeddedVncClient.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-                await _embeddedVncClient.DisposeAsync();
-                _embeddedVncClient = null;
-            }
+            await DetachEmbeddedVncClientAsync(_embeddedVncClient);
+            _embeddedVncDisconnected = false;
+            Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
             if (_activeConsoleSession is not null)
             {
                 _activeConsoleSession.SerialOutputReceived -= OnSessionSerialOutputReceived;
+                _activeConsoleSession.StateMachine.StateChanged -= OnActiveSessionStateChanged;
                 _activeConsoleSession = null;
             }
             _embeddedPointerMask = 0;
             _inputReleasedByHostKey = false;
             EmbeddedFramebufferImage.Source = null;
             _embeddedBitmap = null;
+            _embeddedPresentBuffer = null;
             EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
             EmbeddedOverlayTitle.Text = $"{card.Name} is Stopped";
             EmbeddedOverlaySubtitle.Text = $"Architecture: {card.ArchitectureBadge} · {card.ResourceSummary}\nPress 'Start VM' above to boot this virtual machine.";
@@ -721,24 +856,22 @@ public sealed partial class MainWindow : Window
         if (_activeConsoleSession is not null)
         {
             _activeConsoleSession.SerialOutputReceived -= OnSessionSerialOutputReceived;
+            _activeConsoleSession.StateMachine.StateChanged -= OnActiveSessionStateChanged;
         }
 
         _activeConsoleSession = session;
+        Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
+        _embeddedVncDisconnected = false;
+        _lastSentEmbeddedClipboardText = null;
         UpdateConsoleToolbarForSelectedVm(card);
-
-        SerialConsoleOutputText.Text = string.IsNullOrWhiteSpace(session.GetSerialConsoleHistory())
-            ? $"[Connected to serial console for {card.Name}]\n"
-            : session.GetSerialConsoleHistory();
+        UpdateSerialConsoleConnectionText();
 
         session.SerialOutputReceived -= OnSessionSerialOutputReceived;
         session.SerialOutputReceived += OnSessionSerialOutputReceived;
+        session.StateMachine.StateChanged -= OnActiveSessionStateChanged;
+        session.StateMachine.StateChanged += OnActiveSessionStateChanged;
 
-        if (_embeddedVncClient is not null)
-        {
-            _embeddedVncClient.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-            await _embeddedVncClient.DisposeAsync();
-            _embeddedVncClient = null;
-        }
+        await DetachEmbeddedVncClientAsync(_embeddedVncClient);
 
         if (session.LaunchSpec.Endpoints.VncPort is > 0)
         {
@@ -746,15 +879,20 @@ public sealed partial class MainWindow : Window
             try
             {
                 vnc.FrameUpdated += OnEmbeddedVncFrameUpdated;
-                await vnc.ConnectLocalhostAsync(session.LaunchSpec.Endpoints.VncPort.Value, cancellationToken: ct);
+                vnc.Disconnected += OnEmbeddedVncDisconnected;
+                vnc.ServerClipboardReceived += OnEmbeddedServerClipboardReceived;
+                await vnc.ConnectLocalhostAsync(
+                    session.LaunchSpec.Endpoints.VncPort.Value,
+                    cancellationToken: ct,
+                    password: session.VncPassword);
                 if (ct.IsCancellationRequested)
                 {
-                    vnc.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-                    await vnc.DisposeAsync();
+                    await DetachEmbeddedVncClientAsync(vnc);
                     return;
                 }
 
                 _embeddedVncClient = vnc;
+                _embeddedVncDisconnected = false;
                 EmbeddedDisplayOverlay.Visibility = Visibility.Collapsed;
                 _inputReleasedByHostKey = false;
                 var focused = EmbeddedViewportFocusSink.Focus(FocusState.Programmatic);
@@ -766,13 +904,11 @@ public sealed partial class MainWindow : Window
             }
             catch (OperationCanceledException)
             {
-                vnc.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-                await vnc.DisposeAsync();
+                await DetachEmbeddedVncClientAsync(vnc);
             }
             catch (Exception ex)
             {
-                vnc.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-                await vnc.DisposeAsync();
+                await DetachEmbeddedVncClientAsync(vnc);
                 EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
                 EmbeddedOverlayTitle.Text = "Display Connection Error";
                 EmbeddedOverlaySubtitle.Text = $"Could not connect to localhost VNC on port {session.LaunchSpec.Endpoints.VncPort.Value}: {ex.Message}";
@@ -792,28 +928,280 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    // Issue #30: keep-latest coalescing for the embedded present path.
     private void OnEmbeddedVncFrameUpdated(object? sender, FramebufferUpdateEventArgs e)
     {
-        DispatcherQueue.TryEnqueue(() =>
+        Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
+        Interlocked.Exchange(ref _pendingEmbeddedFrame, e);
+        if (Interlocked.Exchange(ref _embeddedPresentQueued, 1) == 1)
         {
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(PresentLatestEmbeddedFrame);
+    }
+
+    private void PresentLatestEmbeddedFrame()
+    {
+        while (true)
+        {
+            var latest = Interlocked.Exchange(ref _pendingEmbeddedFrame, null);
+            Interlocked.Exchange(ref _embeddedPresentQueued, 0);
+            if (latest is null)
+            {
+                return;
+            }
+
             try
             {
-                if (_embeddedBitmap is null || _embeddedBitmap.PixelWidth != e.Width || _embeddedBitmap.PixelHeight != e.Height)
-                {
-                    _embeddedBitmap = new WriteableBitmap(e.Width, e.Height);
-                    EmbeddedFramebufferImage.Source = _embeddedBitmap;
-                }
-
-                using var stream = _embeddedBitmap.PixelBuffer.AsStream();
-                stream.Position = 0;
-                stream.Write(e.BgraPixels, 0, Math.Min(e.BgraPixels.Length, e.Width * e.Height * 4));
-                _embeddedBitmap.Invalidate();
-                EmbeddedDisplayOverlay.Visibility = Visibility.Collapsed;
+                PresentEmbeddedFrame(latest);
             }
             catch
             {
             }
+
+            if (Volatile.Read(ref _pendingEmbeddedFrame) is null)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _embeddedPresentQueued, 1) == 1)
+            {
+                DispatcherQueue.TryEnqueue(PresentLatestEmbeddedFrame);
+                return;
+            }
+        }
+    }
+
+    private void PresentEmbeddedFrame(FramebufferUpdateEventArgs e)
+    {
+        if (e.Width <= 0 || e.Height <= 0)
+        {
+            return;
+        }
+
+        if (_embeddedBitmap is null || _embeddedBitmap.PixelWidth != e.Width || _embeddedBitmap.PixelHeight != e.Height)
+        {
+            _embeddedBitmap = new WriteableBitmap(e.Width, e.Height);
+            EmbeddedFramebufferImage.Source = _embeddedBitmap;
+            _embeddedPresentBuffer = null;
+        }
+
+        var requiredBytes = (long)e.Width * e.Height * 4;
+        if (requiredBytes > int.MaxValue || e.BgraPixels.Length < requiredBytes)
+        {
+            return;
+        }
+
+        if (_embeddedPresentBuffer is null || _embeddedPresentBuffer.Length < requiredBytes)
+        {
+            _embeddedPresentBuffer = new byte[requiredBytes];
+            e.BgraPixels.CopyTo(_embeddedPresentBuffer, 0);
+        }
+        else if (e.DirtyRects.Count == 0 ||
+                 (e.DirtyRects.Count == 1 && e.DirtyRects[0].X == 0 && e.DirtyRects[0].Y == 0 &&
+                  e.DirtyRects[0].Width == e.Width && e.DirtyRects[0].Height == e.Height))
+        {
+            e.BgraPixels.CopyTo(_embeddedPresentBuffer, 0);
+        }
+        else
+        {
+            FastFramebufferPresenter.BlitDirtyRegions(e.BgraPixels, _embeddedPresentBuffer, e.Width, e.Height, e.DirtyRects);
+        }
+
+        using var stream = _embeddedBitmap.PixelBuffer.AsStream();
+        stream.Position = 0;
+        stream.Write(_embeddedPresentBuffer, 0, (int)requiredBytes);
+        _embeddedBitmap.Invalidate();
+        _embeddedVncDisconnected = false;
+        EmbeddedDisplayOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    // Issue #19: react immediately to an embedded VNC disconnect instead of
+    // waiting for a focus/pointer event to refresh the footer.
+    private void OnEmbeddedVncDisconnected(object? sender, Exception? fault)
+    {
+        if (sender is not RfbVncClient client || !ReferenceEquals(client, _embeddedVncClient))
+        {
+            return;
+        }
+
+        _embeddedPointerMask = 0;
+        var session = _activeConsoleSession;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!ReferenceEquals(client, _embeddedVncClient))
+            {
+                return;
+            }
+
+            _embeddedVncDisconnected = true;
+            var detail = fault is not null ? fault.Message : "connection closed";
+            ConsoleFooterLeftText.Text = $"VNC Disconnected: {detail}";
+            GlobalStatusText.Text = $"Embedded display disconnected: {detail}";
+            if (EmbeddedFramebufferImage.Source is not null)
+            {
+                EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
+                EmbeddedOverlayTitle.Text = "Display Disconnected";
+                EmbeddedOverlaySubtitle.Text = $"The guest display connection was lost: {detail}\nReconnecting automatically...";
+            }
         });
+        _ = ScheduleEmbeddedVncReconnectAsync(client, session);
+    }
+
+    // Max 3 retries with 1s/2s/4s backoff; counter resets on FrameUpdated.
+    private async Task ScheduleEmbeddedVncReconnectAsync(RfbVncClient disconnectedClient, ManagedVmSession? session)
+    {
+        if (session is null || Interlocked.Exchange(ref _embeddedVncReconnectInProgress, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            while (true)
+            {
+                var attempt = Interlocked.Increment(ref _embeddedVncReconnectAttempts);
+                if (attempt > 3)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        GlobalStatusText.Text = "Embedded display reconnect failed after 3 attempts. Restart the VM or reopen the console.";
+                        ConsoleFooterLeftText.Text = "VNC Disconnected: reconnect attempts exhausted";
+                    });
+                    return;
+                }
+
+                var delayMs = 1000 << (attempt - 1);
+                var ct = _attachCts?.Token ?? CancellationToken.None;
+                try
+                {
+                    await Task.Delay(delayMs, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (ct.IsCancellationRequested ||
+                    !ReferenceEquals(_activeConsoleSession, session) ||
+                    !session.StateMachine.IsActiveProcessState ||
+                    session.LaunchSpec.Endpoints.VncPort is not > 0)
+                {
+                    return;
+                }
+
+                await DetachEmbeddedVncClientAsync(disconnectedClient);
+                var replacement = new RfbVncClient();
+                try
+                {
+                    replacement.FrameUpdated += OnEmbeddedVncFrameUpdated;
+                    replacement.Disconnected += OnEmbeddedVncDisconnected;
+                    replacement.ServerClipboardReceived += OnEmbeddedServerClipboardReceived;
+                    await replacement.ConnectLocalhostAsync(
+                        session.LaunchSpec.Endpoints.VncPort.Value,
+                        cancellationToken: ct,
+                        password: session.VncPassword);
+                    if (ct.IsCancellationRequested)
+                    {
+                        await DetachEmbeddedVncClientAsync(replacement);
+                        return;
+                    }
+
+                    _embeddedVncClient = replacement;
+                    _embeddedVncDisconnected = false;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        GlobalStatusText.Text = "Embedded display reconnected.";
+                        UpdateConsoleCaptureVisualState(hasFocus: EmbeddedViewportFocusSink.FocusState != FocusState.Unfocused);
+                    });
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    await DetachEmbeddedVncClientAsync(replacement);
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        ConsoleFooterLeftText.Text = $"VNC Disconnected: {ex.Message}";
+                        GlobalStatusText.Text = $"Embedded display reconnect attempt {attempt} failed: {ex.Message}";
+                    });
+                    // Loop for the next backoff attempt (bounded above).
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _embeddedVncReconnectInProgress, 0);
+        }
+    }
+
+    private void OnEmbeddedServerClipboardReceived(object? sender, string text)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_activeConsoleSession is null ||
+                !_activeConsoleSession.Vm.Integration.EnableClipboardSharing ||
+                !ReferenceEquals(sender, _embeddedVncClient))
+            {
+                return;
+            }
+
+            _lastSentEmbeddedClipboardText = text;
+            CopyTextToClipboard(text);
+        });
+    }
+
+    private async Task TrySyncEmbeddedHostClipboardAsync()
+    {
+        var client = _embeddedVncClient;
+        var session = _activeConsoleSession;
+        if (client is null || session is null || !client.IsConnected ||
+            !session.Vm.Integration.EnableClipboardSharing)
+        {
+            return;
+        }
+
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (!content.Contains(StandardDataFormats.Text))
+            {
+                return;
+            }
+
+            var text = await content.GetTextAsync();
+            if (string.IsNullOrEmpty(text) ||
+                string.Equals(text, _lastSentEmbeddedClipboardText, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _lastSentEmbeddedClipboardText = text;
+            await client.SendClipboardTextAsync(text);
+        }
+        catch
+        {
+            // Host clipboard sync is best effort (non-text content is skipped).
+        }
+    }
+
+    private async Task ReleaseEmbeddedGuestPointerAndKeysAsync()
+    {
+        var client = _embeddedVncClient;
+        if (client is null || !client.IsConnected)
+        {
+            return;
+        }
+
+        try
+        {
+            await client.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0);
+            await client.ReleaseAllPressedKeysAsync();
+        }
+        catch (Exception ex)
+        {
+            GlobalStatusText.Text = $"Could not release guest input: {ex.Message}";
+        }
     }
 
     private void UpdateConsoleToolbarForSelectedVm(VmCardItem card)
@@ -842,6 +1230,22 @@ public sealed partial class MainWindow : Window
         ConsolePauseIcon.Glyph = card.State == VmState.Paused ? "\uE768" : "\uE769";
         ConsolePauseText.Text = card.State == VmState.Paused ? "Resume" : "Pause";
 
+        // Issue #40: gate console actions by actual session state so enabled
+        // controls never silently do nothing.
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        var hasActiveSession = session is not null && session.StateMachine.IsActiveProcessState;
+        var isRunning = session is not null && session.StateMachine.State == VmState.Running;
+        var isPaused = session is not null && session.StateMachine.State == VmState.Paused;
+        ConsolePauseBtn.IsEnabled = isRunning || isPaused;
+        ConsoleResetBtn.IsEnabled = hasActiveSession;
+        ConsoleForceOffBtn.IsEnabled = hasActiveSession;
+        ConsoleCaptureBtn.IsEnabled = hasActiveSession;
+        ConsoleDetachBtn.IsEnabled = hasActiveSession;
+        if (ReferenceEquals(session, _activeConsoleSession))
+        {
+            UpdateSerialConsoleConnectionText();
+        }
+
         var cdrom = card.Vm.Storage.FirstOrDefault(d => d.Media == "cdrom");
         CurrentIsoMenuText.Text = cdrom is not null && !string.IsNullOrWhiteSpace(cdrom.Path)
             ? $"ISO: {Path.GetFileName(cdrom.Path)}"
@@ -866,19 +1270,23 @@ public sealed partial class MainWindow : Window
     {
         if (_viewModel.SelectedVm is not { } card)
         {
+            GlobalStatusText.Text = "No virtual machine is selected.";
             return;
         }
 
         if (card.IsRunningOrPaused)
         {
             var session = _viewModel.ProcessManager.GetSession(card.Id);
-            if (session is not null)
+            if (session is null)
             {
-                await session.ShutDownGracefullyAsync();
-                card.State = session.StateMachine.State;
-                UpdateConsoleToolbarForSelectedVm(card);
-                GlobalStatusText.Text = $"Sent graceful ACPI/QGA shutdown signal to '{card.Name}'.";
+                GlobalStatusText.Text = $"Cannot shut down '{card.Name}': no active session was found for this virtual machine.";
+                return;
             }
+
+            await session.ShutDownGracefullyAsync();
+            card.State = session.StateMachine.State;
+            UpdateConsoleToolbarForSelectedVm(card);
+            GlobalStatusText.Text = $"Sent graceful ACPI/QGA shutdown signal to '{card.Name}'.";
         }
         else
         {
@@ -888,58 +1296,83 @@ public sealed partial class MainWindow : Window
 
     private async void OnConsolePauseClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card) return;
+        if (_viewModel.SelectedVm is not { } card)
+        {
+            GlobalStatusText.Text = "No virtual machine is selected.";
+            return;
+        }
+
         var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is null) return;
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot pause or resume '{card.Name}': the virtual machine is not running.";
+            return;
+        }
 
         if (session.StateMachine.State == VmState.Paused)
         {
             await session.ResumeAsync();
             card.State = VmState.Running;
         }
-        else
+        else if (session.StateMachine.State == VmState.Running)
         {
             await session.PauseAsync();
             card.State = VmState.Paused;
+        }
+        else
+        {
+            GlobalStatusText.Text = $"Cannot pause or resume '{card.Name}' while it is {session.StateMachine.State}.";
+            return;
         }
         UpdateConsoleToolbarForSelectedVm(card);
     }
 
     private async void OnConsoleResetClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card) return;
-        var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null)
+        if (_viewModel.SelectedVm is not { } card)
         {
-            await session.RestartAsync();
-            GlobalStatusText.Text = $"Reset '{card.Name}'.";
+            GlobalStatusText.Text = "No virtual machine is selected.";
+            return;
         }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot reset '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
+        await session.RestartAsync();
+        GlobalStatusText.Text = $"Reset '{card.Name}'.";
     }
 
     private async void OnConsoleForceOffClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card) return;
-        var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null)
+        if (_viewModel.SelectedVm is not { } card)
         {
-            await session.ForceStopAsync();
-            if (_embeddedVncClient is not null)
-            {
-                _embeddedVncClient.FrameUpdated -= OnEmbeddedVncFrameUpdated;
-                await _embeddedVncClient.DisposeAsync();
-                _embeddedVncClient = null;
-            }
-            _embeddedPointerMask = 0;
-            _inputReleasedByHostKey = false;
-            card.State = VmState.Stopped;
-            UpdateConsoleToolbarForSelectedVm(card);
-            EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
-            EmbeddedOverlayTitle.Text = $"{card.Name} Powered Off";
-            EmbeddedOverlaySubtitle.Text = "Virtual machine stopped.";
-            UpdateConsoleCaptureVisualState(hasFocus: false);
-            RefreshTopStatusBanners();
-            GlobalStatusText.Text = $"Force stopped '{card.Name}'.";
+            GlobalStatusText.Text = "No virtual machine is selected.";
+            return;
         }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot force stop '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
+        await session.ForceStopAsync();
+        await DetachEmbeddedVncClientAsync(_embeddedVncClient);
+        _embeddedPointerMask = 0;
+        _inputReleasedByHostKey = false;
+        card.State = VmState.Stopped;
+        UpdateConsoleToolbarForSelectedVm(card);
+        EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
+        EmbeddedOverlayTitle.Text = $"{card.Name} Powered Off";
+        EmbeddedOverlaySubtitle.Text = "Virtual machine stopped.";
+        UpdateConsoleCaptureVisualState(hasFocus: false);
+        RefreshTopStatusBanners();
+        GlobalStatusText.Text = $"Force stopped '{card.Name}'.";
     }
 
     private async void OnConsoleChangeIsoClick(object sender, RoutedEventArgs e)
@@ -1004,7 +1437,18 @@ public sealed partial class MainWindow : Window
 
     private void OnConsoleCaptureScreenshotClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card || _embeddedVncClient is null) return;
+        if (_viewModel.SelectedVm is not { } card)
+        {
+            GlobalStatusText.Text = "No virtual machine is selected.";
+            return;
+        }
+
+        if (_embeddedVncClient is null)
+        {
+            GlobalStatusText.Text = $"Cannot capture '{card.Name}': start the virtual machine and connect its display first.";
+            return;
+        }
+
         var pixels = _embeddedVncClient.SnapshotCurrentFramebuffer(out var w, out var h);
         if (w > 0 && h > 0 && !string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
         {
@@ -1015,11 +1459,19 @@ public sealed partial class MainWindow : Window
             card.ScreenshotPath = shotPath;
             GlobalStatusText.Text = $"Saved guest framebuffer screenshot to {shotPath}";
         }
+        else
+        {
+            GlobalStatusText.Text = $"Cannot capture '{card.Name}': no guest framebuffer is available yet.";
+        }
     }
 
     private void OnConsoleDetachWindowClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card) return;
+        if (_viewModel.SelectedVm is not { } card)
+        {
+            GlobalStatusText.Text = "No virtual machine is selected.";
+            return;
+        }
         var session = _viewModel.ProcessManager.GetSession(card.Id);
         if (session is null || !session.StateMachine.IsActiveProcessState)
         {
@@ -1074,9 +1526,33 @@ public sealed partial class MainWindow : Window
 
     private async void OnSendSerialInputClick(object sender, RoutedEventArgs e)
     {
-        if (_activeConsoleSession is null || string.IsNullOrEmpty(SerialInputBox.Text)) return;
-        await _activeConsoleSession.SendSerialInputAsync(SerialInputBox.Text + "\n");
-        SerialInputBox.Text = string.Empty;
+        if (_activeConsoleSession is null)
+        {
+            GlobalStatusText.Text = "Serial input was not sent: no running virtual machine session is selected.";
+            return;
+        }
+
+        if (string.IsNullOrEmpty(SerialInputBox.Text))
+        {
+            return;
+        }
+
+        try
+        {
+            var sent = await _activeConsoleSession.SendSerialInputAsync(SerialInputBox.Text + "\n");
+            if (sent)
+            {
+                SerialInputBox.Text = string.Empty;
+            }
+            else
+            {
+                GlobalStatusText.Text = "Serial input was not sent: the serial console is not connected. Your text was kept in the input box.";
+            }
+        }
+        catch (Exception ex)
+        {
+            GlobalStatusText.Text = $"Serial input was not sent: {ex.Message} Your text was kept in the input box.";
+        }
     }
 
     private async void OnExecuteQmpInspectorClick(object sender, RoutedEventArgs e)
@@ -1142,10 +1618,11 @@ public sealed partial class MainWindow : Window
         }
 
         e.Handled = true;
-        var keysym = RfbVncClient.MapWindowsVirtualKeyToX11Keysym((int)e.Key, shiftPressed);
         try
         {
-            await _embeddedVncClient.SendKeyEventAsync(keysym, isDown);
+            // Issue #38: client records keysym at key-down (with shift) and
+            // reuses it on key-up.
+            await _embeddedVncClient.SendVirtualKeyEventAsync((int)e.Key, isDown, shiftPressed);
         }
         catch
         {
@@ -1156,24 +1633,15 @@ public sealed partial class MainWindow : Window
     {
         _inputReleasedByHostKey = false;
         UpdateConsoleCaptureVisualState(hasFocus: true);
+        UpdateSerialConsoleConnectionText();
+        _ = TrySyncEmbeddedHostClipboardAsync();
     }
 
     private async void OnConsoleLostFocus(object sender, RoutedEventArgs e)
     {
         _embeddedPointerMask = 0;
         UpdateConsoleCaptureVisualState(hasFocus: false, releasedByHostKey: _inputReleasedByHostKey);
-        if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
-        {
-            return;
-        }
-
-        try
-        {
-            await _embeddedVncClient.ReleaseAllPressedKeysAsync();
-        }
-        catch
-        {
-        }
+        await ReleaseEmbeddedGuestPointerAndKeysAsync();
     }
 
     private void UpdateConsoleCaptureVisualState(bool hasFocus, bool releasedByHostKey = false)
@@ -1199,6 +1667,13 @@ public sealed partial class MainWindow : Window
 
     private string GetConsoleConnectionPrefix()
     {
+        if (_embeddedVncDisconnected &&
+            _activeConsoleSession is { LaunchSpec.Endpoints: var disconnectedEp } &&
+            disconnectedEp.VncPort is > 0)
+        {
+            return $"VNC Disconnected (127.0.0.1:{disconnectedEp.VncPort.Value})";
+        }
+
         if (_embeddedVncClient is { IsConnected: true } &&
             _activeConsoleSession is { LaunchSpec.Endpoints: var ep } &&
             ep.VncPort is > 0)
@@ -1269,6 +1744,12 @@ public sealed partial class MainWindow : Window
             framebufferImage.ActualHeight > 0)
         {
             var imgPt = e.GetCurrentPoint(framebufferImage);
+            if (imgPt.Position.X < 0 || imgPt.Position.X >= framebufferImage.ActualWidth ||
+                imgPt.Position.Y < 0 || imgPt.Position.Y >= framebufferImage.ActualHeight)
+            {
+                return null;
+            }
+
             var gx = (int)Math.Clamp(Math.Round((imgPt.Position.X / framebufferImage.ActualWidth) * Math.Max(1, fbWidth - 1)), 0, fbWidth - 1);
             var gy = (int)Math.Clamp(Math.Round((imgPt.Position.Y / framebufferImage.ActualHeight) * Math.Max(1, fbHeight - 1)), 0, fbHeight - 1);
             return (gx, gy);
@@ -1294,6 +1775,12 @@ public sealed partial class MainWindow : Window
         if (framebufferImage.ActualWidth > 0 && framebufferImage.ActualHeight > 0)
         {
             var imgPt = e.GetCurrentPoint(framebufferImage);
+            if (imgPt.Position.X < 0 || imgPt.Position.X >= framebufferImage.ActualWidth ||
+                imgPt.Position.Y < 0 || imgPt.Position.Y >= framebufferImage.ActualHeight)
+            {
+                return null;
+            }
+
             var gx = (int)Math.Clamp(Math.Round((imgPt.Position.X / framebufferImage.ActualWidth) * Math.Max(1, fbWidth - 1)), 0, fbWidth - 1);
             var gy = (int)Math.Clamp(Math.Round((imgPt.Position.Y / framebufferImage.ActualHeight) * Math.Max(1, fbHeight - 1)), 0, fbHeight - 1);
             return (gx, gy);
@@ -1307,13 +1794,11 @@ public sealed partial class MainWindow : Window
         if (args.WindowActivationState == WindowActivationState.Deactivated && _embeddedVncClient is not null)
         {
             _embeddedPointerMask = 0;
-            try
-            {
-                await _embeddedVncClient.ReleaseAllPressedKeysAsync();
-            }
-            catch
-            {
-            }
+            await ReleaseEmbeddedGuestPointerAndKeysAsync();
+        }
+        else if (args.WindowActivationState != WindowActivationState.Deactivated)
+        {
+            await TrySyncEmbeddedHostClipboardAsync();
         }
     }
 
@@ -1322,6 +1807,7 @@ public sealed partial class MainWindow : Window
         _inputReleasedByHostKey = false;
         EmbeddedViewportFocusSink.Focus(FocusState.Programmatic);
         UpdateConsoleCaptureVisualState(hasFocus: EmbeddedViewportFocusSink.FocusState != FocusState.Unfocused);
+        try { EmbeddedViewportGrid.CapturePointer(e.Pointer); } catch { }
         if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
         {
             return;
@@ -1347,6 +1833,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnEmbeddedViewportPointerReleased(object sender, PointerRoutedEventArgs e)
     {
+        try { EmbeddedViewportGrid.ReleasePointerCapture(e.Pointer); } catch { }
         if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
         {
             _embeddedPointerMask = 0;
@@ -1360,6 +1847,60 @@ public sealed partial class MainWindow : Window
         if (pt.Properties.IsRightButtonPressed) nextMask |= 4;
         _embeddedPointerMask = nextMask;
         await ForwardEmbeddedPointerAsync(e, _embeddedPointerMask, updateFooterStatus: false);
+
+        if (_embeddedPointerMask == 0)
+        {
+            try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0); }
+            catch { }
+        }
+    }
+
+    // Issue #45: RFB wheel buttons 4/5 are bits 3/4 of the pointer mask.
+    private async void OnEmbeddedViewportPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
+        {
+            return;
+        }
+
+        var pt = e.GetCurrentPoint(EmbeddedViewportGrid);
+        var delta = pt.Properties.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        var scalingMode = ScalingModeCombo.SelectedIndex switch
+        {
+            1 => VmDisplayScalingMode.Stretch,
+            2 => VmDisplayScalingMode.OneToOne,
+            _ => VmDisplayScalingMode.FitAspectRatio
+        };
+        var mapped = TryMapViewportPointer(
+            e,
+            EmbeddedViewportGrid,
+            EmbeddedFramebufferImage,
+            _embeddedVncClient.FramebufferWidth,
+            _embeddedVncClient.FramebufferHeight,
+            scalingMode);
+        if (mapped is null)
+        {
+            return;
+        }
+
+        var (gx, gy) = mapped.Value;
+        _lastEmbeddedGuestX = gx;
+        _lastEmbeddedGuestY = gy;
+        var wheelBit = (byte)(delta > 0 ? 8 : 16);
+        try
+        {
+            await _embeddedVncClient.SendPointerEventAsync(gx, gy, (byte)(_embeddedPointerMask | wheelBit));
+            await _embeddedVncClient.SendPointerEventAsync(gx, gy, _embeddedPointerMask);
+        }
+        catch
+        {
+        }
     }
 
     private async Task ForwardEmbeddedPointerAsync(PointerRoutedEventArgs e, byte mask, bool updateFooterStatus = false)
@@ -1389,6 +1930,8 @@ public sealed partial class MainWindow : Window
         }
 
         var (gx, gy) = mapped.Value;
+        _lastEmbeddedGuestX = gx;
+        _lastEmbeddedGuestY = gy;
         if (updateFooterStatus)
         {
             ConsoleFooterLeftText.Text = $"{GetConsoleConnectionPrefix()} · Captured ({gx},{gy}) · Ctrl+Alt to release";
@@ -1404,6 +1947,54 @@ public sealed partial class MainWindow : Window
     }
 
     // ==================== CARD CONTEXT ACTIONS ====================
+
+    // Issue #40: disable card-menu power items that cannot act on the
+    // current session state (checked each time the menu opens).
+    private void OnCardActionMenuOpening(object sender, object args)
+    {
+        if (sender is not MenuFlyout menu)
+        {
+            return;
+        }
+
+        VmCardItem? card = null;
+        foreach (var item in menu.Items)
+        {
+            if (item.Tag is VmCardItem tagged)
+            {
+                card = tagged;
+                break;
+            }
+        }
+
+        if (card is null)
+        {
+            return;
+        }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        var hasActiveSession = session is not null && session.StateMachine.IsActiveProcessState;
+        var canPauseResume = session is not null &&
+            session.StateMachine.State is VmState.Running or VmState.Paused;
+
+        foreach (var item in menu.Items)
+        {
+            if (item is not MenuFlyoutItem flyoutItem)
+            {
+                continue;
+            }
+
+            flyoutItem.IsEnabled = flyoutItem.Text switch
+            {
+                "Detach into Separate Window" => hasActiveSession,
+                "Pause / Resume" => canPauseResume,
+                "Restart Guest" => hasActiveSession,
+                "Shut Down Gracefully" => hasActiveSession,
+                "Force Stop (Power Off)" => hasActiveSession,
+                _ => flyoutItem.IsEnabled
+            };
+        }
+    }
 
     private async void OnCardOpenDisplayClick(object sender, RoutedEventArgs e)
     {
@@ -1422,60 +2013,109 @@ public sealed partial class MainWindow : Window
 
     private void OnCardDetachWindowClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
-        var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null && session.StateMachine.IsActiveProcessState)
+        if ((sender as FrameworkElement)?.Tag is not VmCardItem card)
         {
-            var win = new VmDisplayWindow(card, session);
-            win.Activate();
+            GlobalStatusText.Text = "No virtual machine was selected for this action.";
+            return;
         }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        if (session is null || !session.StateMachine.IsActiveProcessState)
+        {
+            GlobalStatusText.Text = $"Start '{card.Name}' first before detaching its display window.";
+            return;
+        }
+
+        var win = new VmDisplayWindow(card, session);
+        win.Activate();
     }
 
     private async void OnCardPauseResumeClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
+        if ((sender as FrameworkElement)?.Tag is not VmCardItem card)
+        {
+            GlobalStatusText.Text = "No virtual machine was selected for this action.";
+            return;
+        }
+
         var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is null) return;
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot pause or resume '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
         if (session.StateMachine.State == VmState.Paused)
         {
             await session.ResumeAsync();
             card.State = VmState.Running;
         }
-        else
+        else if (session.StateMachine.State == VmState.Running)
         {
             await session.PauseAsync();
             card.State = VmState.Paused;
+        }
+        else
+        {
+            GlobalStatusText.Text = $"Cannot pause or resume '{card.Name}' while it is {session.StateMachine.State}.";
         }
     }
 
     private async void OnCardRestartClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
+        if ((sender as FrameworkElement)?.Tag is not VmCardItem card)
+        {
+            GlobalStatusText.Text = "No virtual machine was selected for this action.";
+            return;
+        }
+
         var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null) await session.RestartAsync();
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot restart '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
+        await session.RestartAsync();
     }
 
     private async void OnCardShutDownClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
-        var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null)
+        if ((sender as FrameworkElement)?.Tag is not VmCardItem card)
         {
-            await session.ShutDownGracefullyAsync();
-            card.State = session.StateMachine.State;
+            GlobalStatusText.Text = "No virtual machine was selected for this action.";
+            return;
         }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot shut down '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
+        await session.ShutDownGracefullyAsync();
+        card.State = session.StateMachine.State;
     }
 
     private async void OnCardForceStopClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
-        var session = _viewModel.ProcessManager.GetSession(card.Id);
-        if (session is not null)
+        if ((sender as FrameworkElement)?.Tag is not VmCardItem card)
         {
-            await session.ForceStopAsync();
-            card.State = VmState.Stopped;
-            RefreshTopStatusBanners();
+            GlobalStatusText.Text = "No virtual machine was selected for this action.";
+            return;
         }
+
+        var session = _viewModel.ProcessManager.GetSession(card.Id);
+        if (session is null)
+        {
+            GlobalStatusText.Text = $"Cannot force stop '{card.Name}': the virtual machine is not running.";
+            return;
+        }
+
+        await session.ForceStopAsync();
+        card.State = VmState.Stopped;
+        RefreshTopStatusBanners();
     }
 
     private void OnCardHardwareClick(object sender, RoutedEventArgs e)
@@ -1508,13 +2148,18 @@ public sealed partial class MainWindow : Window
     {
         if ((sender as FrameworkElement)?.Tag is not VmCardItem card) return;
 
-        // Dependency graph protection for linked clones (§45)
-        var dependents = CloneManager.GetDependentLinkedCloneNames(
-            card.Vm,
-            _viewModel.AllVms.Select(c => c.Vm).ToList());
-        if (dependents.Count > 0)
+        // Issue #11/#42: async guard that also inspects qemu-img backing
+        // files, not only the config-stored parent path.
+        try
         {
-            GlobalStatusText.Text = $"Cannot delete '{card.Name}' because linked clone(s) depend on its base disk: {string.Join(", ", dependents)}";
+            await CloneManager.EnsureNoDependentLinkedClonesAsync(
+                card.Vm,
+                _viewModel.AllVms.Select(c => c.Vm).ToList(),
+                "delete");
+        }
+        catch (InvalidOperationException ex)
+        {
+            GlobalStatusText.Text = ex.Message;
             return;
         }
 
@@ -1739,9 +2384,15 @@ public sealed partial class MainWindow : Window
 
     private void OnAddPortForwardClick(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.SelectedVm is not { } card) return;
+        if (_viewModel.SelectedVm is not { } card)
+        {
+            GlobalStatusText.Text = "Select a virtual machine before adding a port forwarding rule.";
+            return;
+        }
+
         if (!int.TryParse(PfHostPortBox.Text, out var hostPort) || !int.TryParse(PfGuestPortBox.Text, out var guestPort))
         {
+            GlobalStatusText.Text = "Invalid port forwarding: enter numeric host and guest port numbers (1-65535).";
             return;
         }
 
@@ -1791,6 +2442,31 @@ public sealed partial class MainWindow : Window
     private async void OnSaveHardwareEditorClick(object sender, RoutedEventArgs e)
     {
         if (_viewModel.SelectedVm is not { } card) return;
+
+        // Issue #26: validate raw arguments before storing anything; any
+        // warning aborts the save with a dialog listing the problems.
+        var rawArgsToSave = ParseCommandLineArguments(HwRawArgsBox.Text);
+        var rawArgWarnings = QemuCommandBuilder.ValidateCustomArguments(rawArgsToSave);
+        if (rawArgWarnings.Count > 0)
+        {
+            var warningText = string.Join("\n", rawArgWarnings);
+            if (Content?.XamlRoot is not null)
+            {
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = Content.XamlRoot,
+                    Title = "Invalid raw QEMU arguments",
+                    Content = $"{warningText}\n\nRemove these arguments and try saving again. No changes were saved.",
+                    CloseButtonText = "OK",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                await dialog.ShowAsync();
+            }
+
+            GlobalStatusText.Text = $"Hardware changes were not saved: {warningText}";
+            return;
+        }
+
         var vm = card.Vm;
 
         if (!string.IsNullOrWhiteSpace(HwNameBox.Text)) vm.Identity.Name = HwNameBox.Text.Trim();
@@ -1829,7 +2505,7 @@ public sealed partial class MainWindow : Window
         vm.Developer.EnableGdbStub = HwGdbStubCheck.IsChecked == true;
         vm.Boot.PauseAtStartup = HwPauseAtStartCheck.IsChecked == true;
 
-        vm.AdvancedQemuArgs = ParseCommandLineArguments(HwRawArgsBox.Text);
+        vm.AdvancedQemuArgs = rawArgsToSave;
 
         if (!string.IsNullOrWhiteSpace(vm.DirectoryPath))
         {
@@ -2371,7 +3047,7 @@ public sealed partial class MainWindow : Window
         var score = _viewModel.BuildReadinessScoreReport();
         var sb = new StringBuilder(diag);
         sb.AppendLine();
-        sb.AppendLine($"=== Truthful Readiness Score (§93): {score.TotalEarned} / {score.TotalMax} ===");
+        sb.AppendLine($"=== Readiness Score (probe-based inputs only): {score.TotalEarned} / {score.TotalMax} ===");
         foreach (var cat in score.Categories)
         {
             sb.AppendLine($"  {cat.Category,-28} {cat.EarnedPoints,2}/{cat.MaxPoints,-2}  ({cat.Evidence})");
@@ -2701,6 +3377,7 @@ public sealed partial class MainWindow : Window
 
     private void OnMetricsTimerTick(object? sender, object e)
     {
+        UpdateSerialConsoleConnectionText();
         if (_activeConsoleSession is not null && _activeConsoleSession.StateMachine.IsActiveProcessState)
         {
             var m = _activeConsoleSession.SampleHostMetrics();
@@ -2915,6 +3592,14 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            // Issue #44: restore the theme saved before the tour forced
+            // Dark/Light captures, before closing.
+            if (_qaTourSavedTheme is { } savedTheme)
+            {
+                ApplyThemePreference(savedTheme);
+                _qaTourSavedTheme = null;
+            }
+
             _allowCloseConfirmed = true;
             Close();
         }

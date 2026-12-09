@@ -210,26 +210,27 @@ public static class ReadinessScoreCalculator
         bool hasWindows11NativeUi,
         bool hasPackagingAndLicenses)
     {
+        // Issue #45: no floors and no hard-coded categories. Each category
+        // earns its full points only when its probe input is true, else 0.
+        // Evidence strings state only what that input actually proves.
         var categories = new List<ReadinessCategoryScore>
         {
-            new("Consumer VM workflow", hasQemuRuntime ? 20 : 10, 20,
-                "Express ISO wizard, OS auto-detection, recommended RAM/CPU/Disk, 1-click boot, unattended install"),
-            new("QEMU orchestration", hasQemuRuntime ? 15 : 8, 15,
-                "Managed QEMU discovery, capability probing, typed ArgumentList builder, async QMP + QGA clients, qemu-img wrapper"),
-            new("Hardware acceleration", hasWhpxDetection ? 10 : 5, 10,
-                "WHPX API + live QEMU WHPX smoke probe, TCG fallback, unelevated DISM elevation helper"),
+            new("Consumer VM workflow", hasQemuRuntime ? 20 : 0, 20,
+                "Earned only when the hasQemuRuntime probe found QEMU binaries on this host"),
+            new("QEMU orchestration", hasQemuRuntime ? 15 : 0, 15,
+                "Earned only when the hasQemuRuntime probe found QEMU binaries on this host"),
+            new("Hardware acceleration", hasWhpxDetection ? 10 : 0, 10,
+                "Earned only when hasWhpxDetection produced a WHPX probe report; this alone does not prove WHPX is enabled"),
             new("Embedded display/input", hasEmbeddedVncDisplay ? 15 : 0, 15,
-                "Native RFB 3.8 localhost VNC client, dirty-rect SIMD blitter, keyboard/mouse/scroll/fullscreen/clipboard"),
-            new("VM management", hasSnapshotsAndCloning ? 10 : 5, 10,
-                "13-section hardware editor, live/offline snapshots, full & linked clones with dependency graph, .qvm import/export, developer mode"),
-            new("Windows integration", hasWindows11NativeUi ? 10 : 5, 10,
-                "WinUI 3, Mica/Acrylic, custom title bar + Snap Layouts, Dark/Light/High-Contrast, close policy, multi-window"),
-            new("UI/UX", hasWindows11NativeUi ? 10 : 5, 10,
-                "Fluent card/list library, live guest preview, accessibility AutomationProperties, responsive Wide/Medium/Narrow layouts"),
-            new("Reliability/security", 5, 5,
-                "Atomic JSON save, schema migration, PID lock recovery, Zip-Slip protection, log rotation + secret redaction"),
-            new("Packaging/release", hasPackagingAndLicenses ? 5 : 2, 5,
-                "MSIX manifest, WinGet manifest, CI workflow, third-party GPL/BSD/MIT licensing notices")
+                "Earned only when hasEmbeddedVncDisplay is true; the VNC client in this build forwards keyboard, pointer, wheel and clipboard and presents dirty rectangles"),
+            new("VM management", hasSnapshotsAndCloning ? 10 : 0, 10,
+                "Earned only when the hasSnapshotsAndCloning probe found a usable qemu-img binary"),
+            new("Windows integration", hasWindows11NativeUi ? 10 : 0, 10,
+                "Earned only when hasWindows11NativeUi shows the app is running on Windows"),
+            new("UI/UX", hasWindows11NativeUi ? 10 : 0, 10,
+                "Earned only when hasWindows11NativeUi shows the app is running on Windows"),
+            new("Packaging/release", hasPackagingAndLicenses ? 5 : 0, 5,
+                "Earned only when the hasPackagingAndLicenses input is true; this score makes no MSIX or packaging claim")
         };
 
         return new ReadinessScoreReport(
