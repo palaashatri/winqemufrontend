@@ -17,7 +17,8 @@ public sealed record QemuRuntimeEndpoints(
 public sealed record QemuFirmwareResolution(
     string? CodeFilePath,
     string? WritableVarsFilePath,
-    bool UsePflash);
+    bool UsePflash,
+    bool IsSecureBootCode = false);
 
 public sealed record QemuLaunchSpec(
     string ExecutablePath,

@@ -9,10 +9,22 @@ public sealed record IsoFileEntry(string FileName, byte[] Content);
 /// Pure C# ISO 9660 + El Torito bootable image builder.
 /// Used both to package Cloud-Init (cidata) / Windows Autounattend (OEMDRV) seed ISOs (§37)
 /// and to construct bootable El Torito CD-ROM images without external tools.
+/// The primary tree keeps plain ISO names; a parallel Joliet tree (UCS-2BE) and
+/// minimal Rock Ridge NM/SP system-use entries expose the original file names
+/// (e.g. "Autounattend.xml", "user-data") to strict readers (issue #41).
 /// </summary>
 public static class Iso9660Builder
 {
     private const int SectorSize = 2048;
+    private const int MaxFilesPerDirectory = 255;
+    private const int MaxDirectoryRecordLength = 254;
+
+    private readonly record struct DirectoryRecordSpec(
+        byte[] Identifier,
+        int ExtentSector,
+        int DataLength,
+        bool IsDirectory,
+        byte[] SystemUse);
 
     public static void CreateDataIso(
         string outputIsoPath,
@@ -22,26 +34,114 @@ public static class Iso9660Builder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputIsoPath);
         ArgumentNullException.ThrowIfNull(files);
+        ArgumentNullException.ThrowIfNull(volumeIdentifier);
+
+        if (files.Count > MaxFilesPerDirectory)
+        {
+            throw new ArgumentException(
+                $"An ISO directory may contain at most {MaxFilesPerDirectory} files (got {files.Count}).",
+                nameof(files));
+        }
+
+        // Validate every name and pre-compute record sizes before writing anything.
+        var cleanedNames = new List<string>(files.Count);
+        var primaryIds = new List<byte[]>(files.Count);
+        var primarySystemUse = new List<byte[]>(files.Count);
+        var primaryRecordLengths = new List<int>(files.Count);
+        var jolietIds = new List<byte[]>(files.Count);
+        var jolietRecordLengths = new List<int>(files.Count);
+
+        foreach (var entry in files)
+        {
+            if (entry is null || entry.Content is null)
+            {
+                throw new ArgumentException("ISO file entries and their content must not be null.", nameof(files));
+            }
+
+            var clean = string.IsNullOrWhiteSpace(entry.FileName)
+                ? string.Empty
+                : Path.GetFileName(entry.FileName).Trim();
+            if (string.IsNullOrWhiteSpace(clean))
+            {
+                throw new ArgumentException("ISO file names must not be empty.", nameof(files));
+            }
+
+            cleanedNames.Add(clean);
+
+            var isoIdBytes = Encoding.ASCII.GetBytes(FormatIsoFileName(clean));
+            var systemUse = BuildNmSystemUse(Encoding.UTF8.GetBytes(clean));
+            var primaryRecLen = DirectoryRecordLength(isoIdBytes.Length, systemUse.Length);
+            if (primaryRecLen > MaxDirectoryRecordLength)
+            {
+                throw new ArgumentException(
+                    $"File name '{clean}' produces an ISO directory record of {primaryRecLen} bytes, exceeding the {MaxDirectoryRecordLength}-byte limit.",
+                    nameof(files));
+            }
+
+            primaryIds.Add(isoIdBytes);
+            primarySystemUse.Add(systemUse);
+            primaryRecordLengths.Add(primaryRecLen);
+
+            var jolietIdBytes = Encoding.BigEndianUnicode.GetBytes(clean);
+            var jolietRecLen = DirectoryRecordLength(jolietIdBytes.Length, 0);
+            if (jolietRecLen > MaxDirectoryRecordLength)
+            {
+                throw new ArgumentException(
+                    $"File name '{clean}' produces a Joliet directory record of {jolietRecLen} bytes, exceeding the {MaxDirectoryRecordLength}-byte limit.",
+                    nameof(files));
+            }
+
+            jolietIds.Add(jolietIdBytes);
+            jolietRecordLengths.Add(jolietRecLen);
+        }
+
+        // Root "." record carries the SUSP "SP" check entry plus an "ER"
+        // extensions-reference entry identifying RRIP_1991A; strict Rock
+        // Ridge readers (pycdlib, libarchive) only honour NM entries when
+        // both are present.
+        byte[] rootSystemUse =
+        [
+            (byte)'S', (byte)'P', 7, 1, 0xBE, 0xEF, 0x00,
+            (byte)'E', (byte)'R', 18, 1, 10, 0, 0, 1,
+            (byte)'R', (byte)'R', (byte)'I', (byte)'P', (byte)'_',
+            (byte)'1', (byte)'9', (byte)'9', (byte)'1', (byte)'A'
+        ];
+        var primaryDotRecordLength = DirectoryRecordLength(1, rootSystemUse.Length);
+        var dotRecordLength = DirectoryRecordLength(1, 0);
+
+        var primaryDirBytes = ComputeDirectoryBytes(
+            [primaryDotRecordLength, dotRecordLength, .. primaryRecordLengths]);
+        var primaryDirSectors = Math.Max(1, (primaryDirBytes + SectorSize - 1) / SectorSize);
+        var jolietDirBytes = ComputeDirectoryBytes(
+            [dotRecordLength, dotRecordLength, .. jolietRecordLengths]);
+        var jolietDirSectors = Math.Max(1, (jolietDirBytes + SectorSize - 1) / SectorSize);
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputIsoPath))!);
 
         // Layout:
         // Sectors 0..15: System Area (zeros)
         // Sector 16: Primary Volume Descriptor (PVD)
-        // Sector 17: El Torito Boot Record Volume Descriptor (optional, if elToritoBootImage != null)
-        // Sector 18 (or 17): Volume Descriptor Set Terminator
-        // Next sector: Path Table (L-Table)
-        // Next sector: Path Table (M-Table)
-        // Next sector: Root Directory Extent
+        // Sector 17: El Torito Boot Record Volume Descriptor (if bootable) else Joliet SVD
+        // Next sector: Supplementary Volume Descriptor (Joliet SVD, if bootable)
+        // Next sector: Volume Descriptor Set Terminator
+        // Next sectors: Primary L/M path tables, Joliet L/M path tables
+        // Next sectors: Primary root dir extent, Joliet root dir extent
         // Next sector (optional): El Torito Boot Catalog + El Torito Boot Image
         // Subsequent sectors: File extents
 
         var hasElTorito = elToritoBootImage is { Length: > 0 };
-        var terminatorSector = hasElTorito ? 18 : 17;
+        // Readers expect the El Torito Boot Record immediately after the PVD
+        // (sector 17); the Joliet SVD follows it.
+        var bootRecordSector = hasElTorito ? 17 : 0;
+        var supplementarySector = hasElTorito ? 18 : 17;
+        var terminatorSector = hasElTorito ? 19 : 18;
         var lPathTableSector = terminatorSector + 1;
         var mPathTableSector = lPathTableSector + 1;
-        var rootDirSector = mPathTableSector + 1;
-        var nextFreeSector = rootDirSector + 1;
+        var jolietLPathTableSector = mPathTableSector + 1;
+        var jolietMPathTableSector = jolietLPathTableSector + 1;
+        var rootDirSector = jolietMPathTableSector + 1;
+        var jolietRootDirSector = rootDirSector + primaryDirSectors;
+        var nextFreeSector = jolietRootDirSector + jolietDirSectors;
 
         var bootCatalogSector = 0;
         var bootImageSector = 0;
@@ -67,28 +167,45 @@ public static class Iso9660Builder
         var totalSectors = nextFreeSector;
         var image = new byte[totalSectors * SectorSize];
 
-        // 1. Write Root Directory Extent at rootDirSector
-        var rootDirOffset = rootDirSector * SectorSize;
-        var dirCursor = rootDirOffset;
-        dirCursor += WriteDirectoryRecord(image.AsSpan(dirCursor), "\x00", rootDirSector, SectorSize, isDirectory: true);
-        dirCursor += WriteDirectoryRecord(image.AsSpan(dirCursor), "\x01", rootDirSector, SectorSize, isDirectory: true);
-
-        foreach (var (entry, startSector) in fileLocations)
+        // 1. Write Primary Root Directory Extent
+        var primarySpecs = new List<DirectoryRecordSpec>
         {
-            var isoName = FormatIsoFileName(entry.FileName);
-            dirCursor += WriteDirectoryRecord(
-                image.AsSpan(dirCursor),
-                isoName,
-                startSector,
-                entry.Content.Length,
-                isDirectory: false);
+            new([0x00], rootDirSector, primaryDirSectors * SectorSize, true, rootSystemUse),
+            new([0x01], rootDirSector, primaryDirSectors * SectorSize, true, [])
+        };
+        for (var i = 0; i < files.Count; i++)
+        {
+            primarySpecs.Add(new DirectoryRecordSpec(
+                primaryIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, primarySystemUse[i]));
         }
 
-        // 2. Write Path Tables
+        WriteDirectoryExtent(
+            image.AsSpan(rootDirSector * SectorSize, primaryDirSectors * SectorSize),
+            primarySpecs);
+
+        // 2. Write Joliet Root Directory Extent (UCS-2BE names, no system use)
+        var jolietSpecs = new List<DirectoryRecordSpec>
+        {
+            new([0x00], jolietRootDirSector, jolietDirSectors * SectorSize, true, []),
+            new([0x01], jolietRootDirSector, jolietDirSectors * SectorSize, true, [])
+        };
+        for (var i = 0; i < files.Count; i++)
+        {
+            jolietSpecs.Add(new DirectoryRecordSpec(
+                jolietIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, []));
+        }
+
+        WriteDirectoryExtent(
+            image.AsSpan(jolietRootDirSector * SectorSize, jolietDirSectors * SectorSize),
+            jolietSpecs);
+
+        // 3. Write Path Tables (primary and Joliet)
         WritePathTable(image.AsSpan(lPathTableSector * SectorSize, SectorSize), rootDirSector, bigEndian: false);
         WritePathTable(image.AsSpan(mPathTableSector * SectorSize, SectorSize), rootDirSector, bigEndian: true);
+        WritePathTable(image.AsSpan(jolietLPathTableSector * SectorSize, SectorSize), jolietRootDirSector, bigEndian: false);
+        WritePathTable(image.AsSpan(jolietMPathTableSector * SectorSize, SectorSize), jolietRootDirSector, bigEndian: true);
 
-        // 3. Write Primary Volume Descriptor at Sector 16
+        // 4. Write Primary Volume Descriptor at Sector 16
         var pvd = image.AsSpan(16 * SectorSize, SectorSize);
         pvd[0] = 0x01; // Type: Primary Volume Descriptor
         Encoding.ASCII.GetBytes("CD001").CopyTo(pvd[1..6]);
@@ -102,18 +219,28 @@ public static class Iso9660Builder
         WriteBothEndianInt32(pvd.Slice(132, 8), 10); // Path Table Size (10 bytes for root)
         BinaryPrimitives.WriteInt32LittleEndian(pvd.Slice(140, 4), lPathTableSector);
         BinaryPrimitives.WriteInt32BigEndian(pvd.Slice(148, 4), mPathTableSector);
-        // Root Directory Record at offset 156 (34 bytes)
-        WriteDirectoryRecord(pvd.Slice(156, 34), "\x00", rootDirSector, SectorSize, isDirectory: true);
+        // Root Directory Record at offset 156 (34 bytes, no system use in the descriptor copy)
+        WriteDirectoryRecord(pvd.Slice(156, 34), new byte[] { 0x00 }, rootDirSector, primaryDirSectors * SectorSize, isDirectory: true);
         WritePaddedAscii(pvd.Slice(190, 128), volumeIdentifier.ToUpperInvariant());
         WritePaddedAscii(pvd.Slice(318, 128), "WINQEMU FRONTEND");
         WriteDecDateTime(pvd.Slice(813, 17));
         WriteDecDateTime(pvd.Slice(830, 17));
         pvd[881] = 0x01; // File Structure Version
 
-        // 4. Write El Torito Boot Record + Catalog + Image if present
+        // 5. Write Joliet Supplementary Volume Descriptor
+        WriteSupplementaryVolumeDescriptor(
+            image.AsSpan(supplementarySector * SectorSize, SectorSize),
+            volumeIdentifier,
+            totalSectors,
+            jolietLPathTableSector,
+            jolietMPathTableSector,
+            jolietRootDirSector,
+            jolietDirSectors * SectorSize);
+
+        // 6. Write El Torito Boot Record + Catalog + Image if present
         if (hasElTorito)
         {
-            var brvd = image.AsSpan(17 * SectorSize, SectorSize);
+            var brvd = image.AsSpan(bootRecordSector * SectorSize, SectorSize);
             brvd[0] = 0x00; // Boot Record
             Encoding.ASCII.GetBytes("CD001").CopyTo(brvd[1..6]);
             brvd[6] = 0x01;
@@ -147,13 +274,13 @@ public static class Iso9660Builder
             elToritoBootImage.CopyTo(image.AsSpan(bootImageSector * SectorSize));
         }
 
-        // 5. Write Volume Descriptor Set Terminator
+        // 7. Write Volume Descriptor Set Terminator
         var term = image.AsSpan(terminatorSector * SectorSize, SectorSize);
         term[0] = 0xFF;
         Encoding.ASCII.GetBytes("CD001").CopyTo(term[1..6]);
         term[6] = 0x01;
 
-        // 6. Write File Extents
+        // 8. Write File Extents
         foreach (var (entry, startSector) in fileLocations)
         {
             entry.Content.CopyTo(image.AsSpan(startSector * SectorSize));
@@ -162,20 +289,97 @@ public static class Iso9660Builder
         File.WriteAllBytes(outputIsoPath, image);
     }
 
+    private static int DirectoryRecordSystemUseStart(int identifierLength) =>
+        33 + identifierLength + ((identifierLength & 1) == 0 ? 1 : 0);
+
+    private static int DirectoryRecordLength(int identifierLength, int systemUseLength)
+    {
+        var length = DirectoryRecordSystemUseStart(identifierLength) + systemUseLength;
+        return (length & 1) != 0 ? length + 1 : length;
+    }
+
+    private static int ComputeDirectoryBytes(IReadOnlyList<int> recordLengths)
+    {
+        var offset = 0;
+        foreach (var recordLength in recordLengths)
+        {
+            var inSector = offset % SectorSize;
+            if (inSector + recordLength > SectorSize)
+            {
+                offset += SectorSize - inSector;
+            }
+
+            offset += recordLength;
+        }
+
+        return offset;
+    }
+
+    private static byte[] BuildNmSystemUse(byte[] nameBytes)
+    {
+        // SUSP NM entries: "NM", length, version 1, flags (bit 0 = continues in
+        // the next NM entry), then the name component bytes.
+        var result = new List<byte>();
+        var offset = 0;
+        do
+        {
+            var chunk = Math.Min(nameBytes.Length - offset, 100);
+            var continues = offset + chunk < nameBytes.Length;
+            result.Add((byte)'N');
+            result.Add((byte)'M');
+            result.Add((byte)(5 + chunk));
+            result.Add(1);
+            result.Add(continues ? (byte)1 : (byte)0);
+            result.AddRange(nameBytes.AsSpan(offset, chunk).ToArray());
+            offset += chunk;
+        }
+        while (offset < nameBytes.Length);
+
+        return result.ToArray();
+    }
+
+    private static int WriteDirectoryExtent(Span<byte> extent, IReadOnlyList<DirectoryRecordSpec> records)
+    {
+        var cursor = 0;
+        foreach (var record in records)
+        {
+            var recordLength = DirectoryRecordLength(record.Identifier.Length, record.SystemUse.Length);
+            var inSector = cursor % SectorSize;
+            if (inSector + recordLength > SectorSize)
+            {
+                // Directory records must not cross a logical sector boundary.
+                cursor += SectorSize - inSector;
+            }
+
+            cursor += WriteDirectoryRecord(
+                extent.Slice(cursor),
+                record.Identifier,
+                record.ExtentSector,
+                record.DataLength,
+                record.IsDirectory,
+                record.SystemUse);
+        }
+
+        return cursor;
+    }
+
     private static int WriteDirectoryRecord(
         Span<byte> target,
         string identifier,
         int extentSector,
         int dataLength,
-        bool isDirectory)
-    {
-        var idBytes = Encoding.ASCII.GetBytes(identifier);
-        var recLen = 33 + idBytes.Length;
-        if ((recLen & 1) != 0)
-        {
-            recLen++;
-        }
+        bool isDirectory) =>
+        WriteDirectoryRecord(target, Encoding.ASCII.GetBytes(identifier), extentSector, dataLength, isDirectory, default);
 
+    private static int WriteDirectoryRecord(
+        Span<byte> target,
+        byte[] identifierBytes,
+        int extentSector,
+        int dataLength,
+        bool isDirectory,
+        ReadOnlySpan<byte> systemUse = default)
+    {
+        var recLen = DirectoryRecordLength(identifierBytes.Length, systemUse.Length);
         var rec = target[..recLen];
         rec.Clear();
         rec[0] = (byte)recLen;
@@ -192,9 +396,47 @@ public static class Iso9660Builder
         rec[25] = isDirectory ? (byte)0x02 : (byte)0x00;
 
         WriteBothEndianInt16(rec.Slice(28, 4), 1); // Volume Sequence Number
-        rec[32] = (byte)idBytes.Length;
-        idBytes.CopyTo(rec.Slice(33, idBytes.Length));
+        rec[32] = (byte)identifierBytes.Length;
+        identifierBytes.CopyTo(rec.Slice(33, identifierBytes.Length));
+        if (systemUse.Length > 0)
+        {
+            systemUse.CopyTo(rec.Slice(DirectoryRecordSystemUseStart(identifierBytes.Length), systemUse.Length));
+        }
+
         return recLen;
+    }
+
+    private static void WriteSupplementaryVolumeDescriptor(
+        Span<byte> svd,
+        string volumeIdentifier,
+        int totalSectors,
+        int lPathTableSector,
+        int mPathTableSector,
+        int rootDirSector,
+        int rootDirDataLength)
+    {
+        svd.Clear();
+        svd[0] = 0x02; // Type: Supplementary Volume Descriptor (Joliet)
+        Encoding.ASCII.GetBytes("CD001").CopyTo(svd[1..6]);
+        svd[6] = 0x01; // Version 1
+        svd[7] = 0x00; // Volume flags: registered escape sequences
+        WritePaddedUcs2(svd.Slice(8, 32), "WINQEMU");
+        WritePaddedUcs2(svd.Slice(40, 32), volumeIdentifier.ToUpperInvariant());
+        WriteBothEndianInt32(svd.Slice(80, 8), totalSectors); // Volume Space Size
+        // UCS-2 escape sequences at offset 88 (levels 1/2/3), zero padded.
+        Encoding.ASCII.GetBytes("%/@%/C%/E").CopyTo(svd.Slice(88, 32));
+        WriteBothEndianInt16(svd.Slice(120, 4), 1); // Volume Set Size
+        WriteBothEndianInt16(svd.Slice(124, 4), 1); // Volume Sequence Number
+        WriteBothEndianInt16(svd.Slice(128, 4), (short)SectorSize); // Logical Block Size
+        WriteBothEndianInt32(svd.Slice(132, 8), 10); // Path Table Size (10 bytes for root)
+        BinaryPrimitives.WriteInt32LittleEndian(svd.Slice(140, 4), lPathTableSector);
+        BinaryPrimitives.WriteInt32BigEndian(svd.Slice(148, 4), mPathTableSector);
+        WriteDirectoryRecord(svd.Slice(156, 34), new byte[] { 0x00 }, rootDirSector, rootDirDataLength, isDirectory: true);
+        WritePaddedUcs2(svd.Slice(190, 128), "WINQEMU FRONTEND");
+        WritePaddedUcs2(svd.Slice(318, 128), "WINQEMU FRONTEND");
+        WriteDecDateTime(svd.Slice(813, 17));
+        WriteDecDateTime(svd.Slice(830, 17));
+        svd[881] = 0x01; // File Structure Version
     }
 
     private static void WritePathTable(Span<byte> sector, int rootExtentSector, bool bigEndian)
@@ -227,6 +469,20 @@ public static class Iso9660Builder
         target.Fill((byte)padChar);
         var bytes = Encoding.ASCII.GetBytes(text);
         bytes.AsSpan(0, Math.Min(bytes.Length, target.Length)).CopyTo(target);
+    }
+
+    private static void WritePaddedUcs2(Span<byte> target, string text)
+    {
+        for (var i = 0; i < target.Length; i++)
+        {
+            target[i] = (i & 1) == 0 ? (byte)0x00 : (byte)0x20;
+        }
+
+        var charCount = Math.Min(text.Length, target.Length / 2);
+        if (charCount > 0)
+        {
+            Encoding.BigEndianUnicode.GetBytes(text.Substring(0, charCount)).CopyTo(target);
+        }
     }
 
     private static void WriteBothEndianInt32(Span<byte> target, int value)
