@@ -134,7 +134,6 @@ public sealed class QgaClient
         await client.ConnectAsync(IPAddress.Loopback, _port, timeoutCts.Token).ConfigureAwait(false);
         await using var stream = client.GetStream();
         var utf8 = new UTF8Encoding(false);
-        using var reader = new StreamReader(stream, utf8, false, 4096, leaveOpen: true);
         await using var writer = new StreamWriter(stream, utf8, 4096, leaveOpen: true) { AutoFlush = true };
 
         var req = new JsonObject { ["execute"] = command };
@@ -149,7 +148,58 @@ public sealed class QgaClient
             return null;
         }
 
-        var line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+        var line = await ReadLineCappedAsync(stream, timeoutCts.Token).ConfigureAwait(false);
         return string.IsNullOrWhiteSpace(line) ? null : JsonNode.Parse(line) as JsonObject;
+    }
+
+    private static async Task<string?> ReadLineCappedAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        const int maxLineBytes = 1024 * 1024;
+        var buffer = new byte[4096];
+        using var ms = new MemoryStream();
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                if (ms.Length == 0)
+                {
+                    return null;
+                }
+
+                break;
+            }
+
+            for (var i = 0; i < read; i++)
+            {
+                var b = buffer[i];
+                if (b == (byte)'\n')
+                {
+                    var bytes = ms.ToArray();
+                    var len = bytes.Length;
+                    if (len > 0 && bytes[len - 1] == (byte)'\r')
+                    {
+                        len--;
+                    }
+
+                    return Encoding.UTF8.GetString(bytes, 0, len);
+                }
+
+                ms.WriteByte(b);
+                if (ms.Length > maxLineBytes)
+                {
+                    throw new InvalidDataException("QGA response line exceeded the 1 MiB limit.");
+                }
+            }
+        }
+
+        var tail = ms.ToArray();
+        var tailLen = tail.Length;
+        if (tailLen > 0 && tail[tailLen - 1] == (byte)'\r')
+        {
+            tailLen--;
+        }
+
+        return Encoding.UTF8.GetString(tail, 0, tailLen);
     }
 }
