@@ -84,6 +84,17 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += OnAppWindowClosing;
         Closed += OnMainWindowClosed;
         Activated += OnWindowActivated;
+
+        // Surface view-model status messages (WHPX fallback, skipped configs,
+        // skipped seed cleanup...) in the existing global status bar.
+        _viewModel.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.StatusText))
+            {
+                DispatcherQueue?.TryEnqueue(() => GlobalStatusText.Text = _viewModel.StatusText);
+            }
+        };
+
         _ = InitializeUiAsync();
     }
 
@@ -788,7 +799,16 @@ public sealed partial class MainWindow : Window
 
     private void OnActiveSessionStateChanged(object? sender, VmStateTransitionEvent e)
     {
-        DispatcherQueue.TryEnqueue(UpdateSerialConsoleConnectionText);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            UpdateSerialConsoleConnectionText();
+            // Gating must follow the live state: a guest that powers itself
+            // off must not leave Pause/Reset enabled.
+            if (ConsoleVmSelector.SelectedItem is VmCardItem selectedCard)
+            {
+                UpdateConsoleToolbarForSelectedVm(selectedCard);
+            }
+        });
     }
 
     // Issue #39: only claim "Connected" when the session reports a live
@@ -806,7 +826,7 @@ public sealed partial class MainWindow : Window
             ? history
             : session.IsSerialConnected
                 ? $"[Connected to serial console for {session.Vm.Identity.Name}]\n"
-                : $"[Serial console not connected for {session.Vm.Identity.Name}; sent input is kept until it connects]\n";
+                : $"[Serial console not connected for {session.Vm.Identity.Name}; input cannot be sent until it connects]\n";
         if (!string.Equals(SerialConsoleOutputText.Text, desired, StringComparison.Ordinal))
         {
             SerialConsoleOutputText.Text = desired;
@@ -1110,6 +1130,9 @@ public sealed partial class MainWindow : Window
 
                     _embeddedVncClient = replacement;
                     _embeddedVncDisconnected = false;
+                    // A successful reconnect resets the budget even before the
+                    // first frame arrives (a static guest may send none).
+                    Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
                     DispatcherQueue.TryEnqueue(() =>
                     {
                         GlobalStatusText.Text = "Embedded display reconnected.";
@@ -1283,10 +1306,18 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            await session.ShutDownGracefullyAsync();
+            try
+            {
+                await session.ShutDownGracefullyAsync();
+                GlobalStatusText.Text = $"Sent graceful ACPI/QGA shutdown signal to '{card.Name}'.";
+            }
+            catch (Exception ex)
+            {
+                GlobalStatusText.Text = $"Graceful shutdown of '{card.Name}' did not complete: {ex.Message} Use Force Off if the guest is unresponsive.";
+            }
+
             card.State = session.StateMachine.State;
             UpdateConsoleToolbarForSelectedVm(card);
-            GlobalStatusText.Text = $"Sent graceful ACPI/QGA shutdown signal to '{card.Name}'.";
         }
         else
         {
@@ -1361,11 +1392,19 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await session.ForceStopAsync();
+        try
+        {
+            await session.ForceStopAsync();
+        }
+        catch (Exception ex)
+        {
+            GlobalStatusText.Text = $"Force stop of '{card.Name}' failed: {ex.Message} (state: {session.StateMachine.State})";
+        }
+
         await DetachEmbeddedVncClientAsync(_embeddedVncClient);
         _embeddedPointerMask = 0;
         _inputReleasedByHostKey = false;
-        card.State = VmState.Stopped;
+        card.State = session.StateMachine.State;
         UpdateConsoleToolbarForSelectedVm(card);
         EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
         EmbeddedOverlayTitle.Text = $"{card.Name} Powered Off";
@@ -1586,6 +1625,11 @@ public sealed partial class MainWindow : Window
         await HandleConsolePreviewKeyAsync(e, isDown: false);
     }
 
+    private static bool IsAltGrChord(KeyRoutedEventArgs e) =>
+        e.KeyStatus.ScanCode == 0x38 &&
+        e.KeyStatus.IsExtendedKey &&
+        e.Key is VirtualKey.Menu or VirtualKey.Control;
+
     private async Task HandleConsolePreviewKeyAsync(KeyRoutedEventArgs e, bool isDown)
     {
         if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
@@ -1600,7 +1644,9 @@ public sealed partial class MainWindow : Window
         var menuPressed = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
-        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete)
+        // AltGr is reported as Ctrl+Alt; it is a text-input modifier (the guest
+        // needs it for @, €, { ...), not the host-key chord.
+        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !IsAltGrChord(e))
         {
             e.Handled = true;
             _inputReleasedByHostKey = true;
@@ -1855,6 +1901,20 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnEmbeddedViewportPointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        // Capture can be stolen (Alt+Tab, popup, window drag) while a button is
+        // held; without this the guest keeps the button pressed forever.
+        _embeddedPointerMask = 0;
+        if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
+        {
+            return;
+        }
+
+        try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0); }
+        catch { }
+    }
+
     // Issue #45: RFB wheel buttons 4/5 are bits 3/4 of the pointer mask.
     private async void OnEmbeddedViewportPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
@@ -2094,7 +2154,15 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await session.ShutDownGracefullyAsync();
+        try
+        {
+            await session.ShutDownGracefullyAsync();
+        }
+        catch (Exception ex)
+        {
+            GlobalStatusText.Text = $"Graceful shutdown of '{card.Name}' did not complete: {ex.Message} Use Force Off if the guest is unresponsive.";
+        }
+
         card.State = session.StateMachine.State;
     }
 
@@ -2113,8 +2181,16 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await session.ForceStopAsync();
-        card.State = VmState.Stopped;
+        try
+        {
+            await session.ForceStopAsync();
+        }
+        catch (Exception ex)
+        {
+            GlobalStatusText.Text = $"Force stop of '{card.Name}' failed: {ex.Message} (state: {session.StateMachine.State})";
+        }
+
+        card.State = session.StateMachine.State;
         RefreshTopStatusBanners();
     }
 
@@ -3424,7 +3500,8 @@ public sealed partial class MainWindow : Window
         {
             foreach (var s in runningSessions)
             {
-                await s.ForceStopAsync();
+                try { await s.ForceStopAsync(); }
+                catch (Exception ex) { Debug.WriteLine($"Force stop during close failed: {ex.Message}"); }
             }
             _allowCloseConfirmed = true;
             Close();

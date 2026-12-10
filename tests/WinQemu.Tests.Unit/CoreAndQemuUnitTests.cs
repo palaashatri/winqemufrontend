@@ -768,7 +768,9 @@ public sealed class CoreAndQemuUnitTests
             }
 
             var store = new VmConfigurationStore();
-            await Assert.ThrowsAnyAsync<Exception>(() =>
+            // The zip-slip guard itself must reject the entry (not some later,
+            // unrelated failure such as a missing vm.json).
+            await Assert.ThrowsAsync<System.Security.SecurityException>(() =>
                 store.ImportPortablePackageAsync(qvmFile, libDir));
 
             Assert.False(File.Exists(Path.Combine(rootDir, "evil.txt")), "Zip-Slip wrote outside the import target.");
@@ -925,8 +927,13 @@ public sealed class CoreAndQemuUnitTests
             var cloneManager = new CloneManager(new VmConfigurationStore());
             var qemuImg = new QemuImgClient(@"C:\qemu\qemu-img.exe");
 
-            await Assert.ThrowsAnyAsync<Exception>(() => cloneManager.CloneVmAsync(
+            // Must be the missing-disk guard, not a downstream qemu-img error.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => cloneManager.CloneVmAsync(
                 sourceVm, "Clone Missing Disk", VmCloneKind.FullClone, Path.Combine(tempRoot, "Lib"), qemuImg));
+            var libraryDir = Path.Combine(tempRoot, "Lib");
+            Assert.True(
+                !Directory.Exists(libraryDir) || Directory.GetDirectories(libraryDir).Length == 0,
+                "A clone directory was left behind despite the missing-disk failure.");
         }
         finally
         {

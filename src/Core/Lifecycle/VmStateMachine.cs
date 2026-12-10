@@ -122,7 +122,8 @@ public sealed class VmStateMachine
             (VmState.Created, VmState.Stopped) => true,
             (VmState.Created, VmState.Starting) => true,
             (VmState.Stopped, VmState.Starting) => true,
-            (VmState.Stopped, VmState.Running) => true, // Reattached process
+            // Stopped must never move straight back to Running: a late QMP
+            // event after a stop would resurrect a dead VM in the UI.
             (VmState.Crashed, VmState.Starting) => true,
             (VmState.Unavailable, VmState.Stopped) => true,
             (VmState.Unavailable, VmState.Starting) => true,
@@ -149,8 +150,6 @@ public sealed class VmStateMachine
             (VmState.ShuttingDown, VmState.Running) => true,
             (VmState.Crashed, VmState.Stopping) => true,
             (VmState.Crashed, VmState.ShuttingDown) => true,
-            (VmState.Stopping, VmState.Running) => true,
-            (VmState.Stopping, VmState.Paused) => true,
             _ => false
         };
     }

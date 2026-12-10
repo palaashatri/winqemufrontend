@@ -366,7 +366,7 @@ public sealed class FakeQmpServerTests
 
         await using var client = new QmpClient();
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        await Assert.ThrowsAnyAsync<Exception>(() =>
+        await Assert.ThrowsAnyAsync<TimeoutException>(() =>
             client.ConnectTcpLoopbackAsync(server.Port, TimeSpan.FromSeconds(3)));
         stopwatch.Stop();
 

@@ -73,6 +73,12 @@ public sealed class RfbVncClient : IAsyncDisposable
         var deadline = DateTimeOffset.UtcNow + effectiveTimeout;
         Exception? lastError = null;
 
+        // Reconnects reuse this instance; drop any previous connection first
+        // so retries cannot leak sockets.
+        try { _tcpClient?.Dispose(); } catch { }
+        _tcpClient = null;
+        _stream = null;
+
         while (DateTimeOffset.UtcNow < deadline)
         {
             var client = new TcpClient();
@@ -103,6 +109,12 @@ public sealed class RfbVncClient : IAsyncDisposable
                 client.Dispose();
                 lastError = ex;
                 break;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException)
+            {
+                // Authentication/protocol failures cannot be fixed by retrying.
+                client.Dispose();
+                throw;
             }
             catch (Exception ex)
             {
@@ -517,7 +529,27 @@ public sealed class RfbVncClient : IAsyncDisposable
         var secResult = BinaryPrimitives.ReadUInt32BigEndian(secResultBuf);
         if (secResult != 0)
         {
-            throw new InvalidOperationException($"VNC security handshake failed with status {secResult}.");
+            // RFB 3.8 follows a failed result with a reason string; read it so
+            // the user sees "authentication failed" rather than a timeout.
+            var reason = string.Empty;
+            try
+            {
+                var reasonLenBuf = new byte[4];
+                await ReadExactAsync(stream, reasonLenBuf, cancellationToken).ConfigureAwait(false);
+                var reasonLen = BinaryPrimitives.ReadUInt32BigEndian(reasonLenBuf);
+                if (reasonLen is > 0 and <= 1024)
+                {
+                    var reasonBuf = new byte[reasonLen];
+                    await ReadExactAsync(stream, reasonBuf, cancellationToken).ConfigureAwait(false);
+                    reason = Encoding.UTF8.GetString(reasonBuf);
+                }
+            }
+            catch
+            {
+            }
+
+            throw new InvalidOperationException(
+                $"VNC authentication failed (status {secResult}){(string.IsNullOrWhiteSpace(reason) ? "." : $": {reason}")}");
         }
 
         // 3. Send ClientInit (shared = 1)
@@ -670,6 +702,12 @@ public sealed class RfbVncClient : IAsyncDisposable
             {
                 _pressedKeysyms.Clear();
             }
+
+            // Close the socket on every exit path (fault included) so a
+            // disconnected client never keeps the port open.
+            try { _tcpClient?.Dispose(); } catch { }
+            _tcpClient = null;
+            _stream = null;
 
             try { Disconnected?.Invoke(this, fault); } catch { }
         }

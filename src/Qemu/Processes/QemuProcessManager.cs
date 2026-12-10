@@ -80,14 +80,43 @@ public sealed class ManagedVmSession : IAsyncDisposable
     internal int? AdoptedSwtpmPid { get; set; }
     internal bool StartupHandshakeCompleted { get; set; }
     internal event Action<ManagedVmSession>? ProcessExitedTerminal;
+    private bool _keepCompanionsOnDispose;
 
     public void PreserveLockFileForKeepRunningOnExit()
     {
+        _keepCompanionsOnDispose = true;
         if (_lockHandle is not null)
         {
             _lockHandle.DeleteFileOnDispose = false;
             _lockHandle.Dispose();
             _lockHandle = null;
+        }
+    }
+
+    /// <summary>
+    /// Kills a swtpm process only after verifying the pid still belongs to a
+    /// swtpm instance -- a recycled pid must never be killed.
+    /// </summary>
+    private static void TryKillSwtpmProcess(int pid)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId)
+        {
+            return;
+        }
+
+        try
+        {
+            using var adopted = Process.GetProcessById(pid);
+            if (adopted.HasExited ||
+                !string.Equals(adopted.ProcessName, "swtpm", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            adopted.Kill(entireProcessTree: true);
+        }
+        catch
+        {
         }
     }
 
@@ -324,7 +353,7 @@ public sealed class ManagedVmSession : IAsyncDisposable
             return;
         }
 
-        var revertState = previousState is VmState.Paused ? VmState.Paused : VmState.Running;
+        var revertState = previousState is VmState.Paused or VmState.Suspended ? previousState : VmState.Running;
         try
         {
             if (StateMachine.State == VmState.ShuttingDown)
@@ -518,6 +547,15 @@ public sealed class ManagedVmSession : IAsyncDisposable
         try
         {
             AppendLog("QMP-EVENT", e.EventName);
+
+            // Events queued before a stop can be delivered after it; they must
+            // not move a stopped/stopping/crashed VM back to a live state.
+            var state = StateMachine.State;
+            if (state is VmState.Stopping or VmState.Stopped or VmState.Crashed or VmState.Unavailable)
+            {
+                return;
+            }
+
             switch (e.EventName.ToUpperInvariant())
             {
                 case "STOP":
@@ -555,29 +593,26 @@ public sealed class ManagedVmSession : IAsyncDisposable
             VmLockManager.ReleaseLockFile(Vm.DirectoryPath);
         }
 
+        if (_keepCompanionsOnDispose)
+        {
+            // Keep-running close: QEMU stays alive, so its TPM emulator must
+            // stay alive too (it is re-adopted on the next launch).
+            return;
+        }
+
         var companion = Interlocked.Exchange(ref _companionResource, null);
         if (companion is not null)
         {
             try { companion.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         }
-        else if (AdoptedSwtpmPid is int adoptedPid && adoptedPid > 0 && adoptedPid != Environment.ProcessId)
+        else if (AdoptedSwtpmPid is int adoptedPid)
         {
             AdoptedSwtpmPid = null;
             var qemuPid = -1;
             try { qemuPid = _process.Id; } catch { }
             if (adoptedPid != qemuPid)
             {
-                try
-                {
-                    using var adopted = Process.GetProcessById(adoptedPid);
-                    if (!adopted.HasExited)
-                    {
-                        adopted.Kill(entireProcessTree: true);
-                    }
-                }
-                catch
-                {
-                }
+                TryKillSwtpmProcess(adoptedPid);
             }
         }
     }
@@ -727,24 +762,17 @@ public sealed class ManagedVmSession : IAsyncDisposable
         try { await _sessionCts.CancelAsync().ConfigureAwait(false); } catch { }
         try { _serialClient?.Dispose(); } catch { }
         try { await Qmp.DisposeAsync().ConfigureAwait(false); } catch { }
-        var companion = Interlocked.Exchange(ref _companionResource, null);
-        if (companion is not null)
+        if (!_keepCompanionsOnDispose)
         {
-            try { await companion.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-        else if (AdoptedSwtpmPid is int adoptedPid && adoptedPid > 0 && adoptedPid != Environment.ProcessId)
-        {
-            AdoptedSwtpmPid = null;
-            try
+            var companion = Interlocked.Exchange(ref _companionResource, null);
+            if (companion is not null)
             {
-                using var adopted = Process.GetProcessById(adoptedPid);
-                if (!adopted.HasExited)
-                {
-                    adopted.Kill(entireProcessTree: true);
-                }
+                try { await companion.DisposeAsync().ConfigureAwait(false); } catch { }
             }
-            catch
+            else if (AdoptedSwtpmPid is int adoptedPid)
             {
+                AdoptedSwtpmPid = null;
+                TryKillSwtpmProcess(adoptedPid);
             }
         }
 
@@ -909,6 +937,29 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 psi.ArgumentList.Add(arg);
             }
 
+            // QEMU reads the VNC password from this file during startup. It is
+            // written here (never in Build, which also runs for previews) and
+            // deleted in the outer finally below on every outcome.
+            if (!string.IsNullOrWhiteSpace(launchSpec.VncPasswordFilePath) &&
+                !string.IsNullOrWhiteSpace(launchSpec.VncPassword))
+            {
+                try
+                {
+                    var passwordDir = Path.GetDirectoryName(launchSpec.VncPasswordFilePath);
+                    if (!string.IsNullOrWhiteSpace(passwordDir))
+                    {
+                        Directory.CreateDirectory(passwordDir);
+                    }
+
+                    File.WriteAllText(launchSpec.VncPasswordFilePath, launchSpec.VncPassword);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not write the VNC password secret file required by the generated QEMU command line: {ex.Message}", ex);
+                }
+            }
+
             proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("Failed to start QEMU process.");
         }
@@ -970,6 +1021,7 @@ public sealed class QemuProcessManager : IAsyncDisposable
                         ProcessId = proc.Id,
                         ProcessStartTimeUtc = startTimeUtc,
                         QmpPort = launchSpec.Endpoints.QmpPort,
+                        QmpPipeName = launchSpec.Endpoints.QmpPipeName,
                         VncPort = launchSpec.Endpoints.VncPort,
                         SerialPort = launchSpec.Endpoints.SerialPort,
                         ActiveAccelerator = launchSpec.ActiveAccelerator,
@@ -1024,15 +1076,10 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 mappedState == VmState.Starting ? VmState.Running : mappedState,
                 $"QMP connected ({status.Status})");
 
-            // QEMU has read the VNC secret file during startup; remove it now
-            // that the handshake succeeded (the password lives only in memory).
-            TryDeleteVncPasswordFile(launchSpec);
-
             return session;
         }
         catch (Exception ex)
         {
-            TryDeleteVncPasswordFile(launchSpec);
             int? exitCode = null;
             try
             {
@@ -1092,6 +1139,9 @@ public sealed class QemuProcessManager : IAsyncDisposable
         }
         finally
         {
+            // Covers success, failure, and early throws: the secret file must
+            // never outlive the launch attempt.
+            TryDeleteVncPasswordFile(launchSpec);
             ReleaseStart(vm.Identity.Id);
         }
     }
@@ -1153,6 +1203,7 @@ public sealed class QemuProcessManager : IAsyncDisposable
                             ProcessId = lockRecord.ProcessId,
                             ProcessStartTimeUtc = lockRecord.ProcessStartTimeUtc,
                             QmpPort = lockRecord.QmpPort,
+                            QmpPipeName = lockRecord.QmpPipeName,
                             VncPort = lockRecord.VncPort,
                             SerialPort = lockRecord.SerialPort,
                             ActiveAccelerator = lockRecord.ActiveAccelerator,
@@ -1176,17 +1227,30 @@ public sealed class QemuProcessManager : IAsyncDisposable
             }
 
             qmpClient = new QmpClient();
-            await qmpClient.ConnectTcpLoopbackAsync(
-                lockRecord.QmpPort,
-                TimeSpan.FromSeconds(3),
-                cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(lockRecord.QmpPipeName))
+            {
+                await qmpClient.ConnectNamedPipeAsync(
+                    lockRecord.QmpPipeName,
+                    TimeSpan.FromSeconds(3),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await qmpClient.ConnectTcpLoopbackAsync(
+                    lockRecord.QmpPort,
+                    TimeSpan.FromSeconds(3),
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             var endpoints = new QemuRuntimeEndpoints(
                 QmpPort: lockRecord.QmpPort,
                 VncPort: lockRecord.VncPort,
                 SerialPort: lockRecord.SerialPort,
                 GuestAgentPort: null,
-                TpmEmulatorPort: null);
+                TpmEmulatorPort: null)
+            {
+                QmpPipeName = lockRecord.QmpPipeName ?? string.Empty
+            };
 
             var launchSpec = new QemuLaunchSpec(
                 ExecutablePath: executablePath,

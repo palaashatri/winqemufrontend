@@ -423,8 +423,10 @@ public static class Iso9660Builder
         WritePaddedUcs2(svd.Slice(8, 32), "WINQEMU");
         WritePaddedUcs2(svd.Slice(40, 32), volumeIdentifier.ToUpperInvariant());
         WriteBothEndianInt32(svd.Slice(80, 8), totalSectors); // Volume Space Size
-        // UCS-2 escape sequences at offset 88 (levels 1/2/3), zero padded.
-        Encoding.ASCII.GetBytes("%/@%/C%/E").CopyTo(svd.Slice(88, 32));
+        // UCS-2 level-3 escape sequence at offset 88, zero padded. Readers use
+        // the FIRST sequence, so declaring level 1 ("%/@") while writing
+        // long Joliet names would apply level-1 length limits to them.
+        Encoding.ASCII.GetBytes("%/E").CopyTo(svd.Slice(88, 32));
         WriteBothEndianInt16(svd.Slice(120, 4), 1); // Volume Set Size
         WriteBothEndianInt16(svd.Slice(124, 4), 1); // Volume Sequence Number
         WriteBothEndianInt16(svd.Slice(128, 4), (short)SectorSize); // Logical Block Size

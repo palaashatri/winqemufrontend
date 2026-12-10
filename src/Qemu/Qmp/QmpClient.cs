@@ -44,6 +44,7 @@ public sealed class QmpClient : IAsyncDisposable
     private Task? _readLoopTask;
     private long _nextRequestId;
     private int _isConnected;
+    private int _connectedGeneration;
     private int _generation;
     private int _negotiatedGeneration;
     private int _disposedFlag;
@@ -193,6 +194,7 @@ public sealed class QmpClient : IAsyncDisposable
                 }
             }
 
+            Volatile.Write(ref _connectedGeneration, generation);
             Interlocked.Exchange(ref _isConnected, 1);
             _readLoopTask = Task.Run(() => ReadLoopAsync(lineReader, generation, _disposeCts.Token));
 
@@ -354,7 +356,10 @@ public sealed class QmpClient : IAsyncDisposable
             }
             finally
             {
-                _writeLock.Release();
+                // The client may have been disposed while this command was in
+                // flight; releasing a disposed semaphore must not mask the
+                // command's own result with an ObjectDisposedException.
+                try { _writeLock.Release(); } catch (ObjectDisposedException) { }
             }
 
             await using var reg = timeoutCts.Token.Register(() =>
@@ -648,7 +653,10 @@ public sealed class QmpClient : IAsyncDisposable
         }
         finally
         {
-            if (generation == Volatile.Read(ref _generation))
+            // Atomic transition: only the loop that owns the current connected
+            // generation may clear the connection state. A check-then-act here
+            // could clear a freshly attached generation's state.
+            if (Interlocked.CompareExchange(ref _connectedGeneration, 0, generation) == generation)
             {
                 Interlocked.Exchange(ref _isConnected, 0);
                 var fault = disconnectReason ?? new IOException("QMP client disconnected.");
@@ -687,7 +695,9 @@ public sealed class QmpClient : IAsyncDisposable
             try { await _readLoopTask.ConfigureAwait(false); } catch { }
         }
 
-        try { _writeLock.Dispose(); } catch { }
-        try { _disposeCts.Dispose(); } catch { }
+        // _writeLock and _disposeCts are intentionally not disposed: in-flight
+        // commands may still be waiting on/releasing them, and disposing would
+        // turn their normal completion into ObjectDisposedException. They hold
+        // no unmanaged resources, so GC reclaims them.
     }
 }

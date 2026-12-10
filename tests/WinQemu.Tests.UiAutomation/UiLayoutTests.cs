@@ -255,7 +255,7 @@ public sealed class UiLayoutTests
         try
         {
             var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
-            var hasWindowOrResponds = false;
+            var hasWindow = false;
             while (DateTimeOffset.UtcNow < deadline)
             {
                 process.Refresh();
@@ -264,9 +264,11 @@ public sealed class UiLayoutTests
                     break;
                 }
 
-                if (!string.IsNullOrWhiteSpace(process.MainWindowTitle) || process.Responding)
+                // MainWindowHandle != 0 is the real "a window exists" signal;
+                // Process.Responding is true even for a windowless process.
+                if (process.MainWindowHandle != IntPtr.Zero)
                 {
-                    hasWindowOrResponds = true;
+                    hasWindow = true;
                     break;
                 }
 
@@ -278,8 +280,8 @@ public sealed class UiLayoutTests
             var exitInfo = process.HasExited ? $"code {process.ExitCode}" : "still running";
             Assert.False(process.HasExited,
                 $"WinQemu.App.exe exited early ({exitInfo}) during launch smoke test.");
-            Assert.True(hasWindowOrResponds,
-                "WinQemu.App.exe stayed alive but never showed a window title nor responded within 15s.");
+            Assert.True(hasWindow,
+                "WinQemu.App.exe stayed alive but never created a top-level window within 15s.");
         }
         finally
         {

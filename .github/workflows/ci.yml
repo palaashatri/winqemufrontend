@@ -38,8 +38,8 @@ jobs:
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         # No dotnet-version here: global.json pins SDK 10.0.405 (rollForward latestFeature).
 
-      - name: Restore dependencies
-        run: dotnet restore WinQemu.sln
+      - name: Restore dependencies (locked)
+        run: dotnet restore WinQemu.sln --locked-mode
 
       - name: Build solution (Release)
         run: dotnet build WinQemu.sln --configuration Release --no-restore -p:TreatWarningsAsErrors=true
@@ -50,14 +50,19 @@ jobs:
       # projects added to WinQemu.sln run here automatically (issue #50).
       - name: Run Unit, Fake-QMP and UI Layout tests
         shell: pwsh
-        run: pwsh scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu" -ExtraArgs "--no-build"
+        # LaunchSmoke is excluded from CI: a hosted runner has no interactive
+        # desktop session, so a window can never appear there. Run it locally.
+        run: pwsh scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&TestCategory!=LaunchSmoke" -ExtraArgs "--no-build"
 
       # Issue #46: install QEMU so the integration suite actually runs in CI
       # instead of silently skipping, then fail the job if every test skipped
       # or any test failed (parsed from the TRX report).
       - name: Install QEMU
         shell: pwsh
-        run: choco install qemu -y --no-progress
+        # Pinned to the 2026-08-11 build (QEMU 11.1.0 -- the version the fix
+        # branch was verified against). Floating here picked up a QEMU 12.0.0-rc
+        # from chocolatey, which silently changes the integration evidence.
+        run: choco install qemu --version=2026.8.11 -y --no-progress
 
       - name: Run Real-QEMU Integration Suite
         shell: pwsh
@@ -87,14 +92,25 @@ jobs:
             Write-Host "::error::No integration test passed (all skipped?) - refusing a green job with zero real-QEMU evidence"
             exit 1
           }
+          # Partial-skip guard: a single passing test (e.g. only the TCG
+          # lifecycle test) must not count as full evidence. WHPX may
+          # legitimately skip on hosts without nested virtualization, so
+          # require at least 3 passing tests rather than zero skips.
+          if ($passed -lt 3) {
+            Write-Host "::error::Only $passed integration test(s) passed ($skipped skipped) - need at least 3 for meaningful real-QEMU evidence"
+            exit 1
+          }
 
       # Release binaries are only produced for nightly/tag/main pushes
       # (issue #50): PR and agent-branch builds test but do not publish.
+      # NOT single-file: WinUI 3 apps crash at startup when published with
+      # PublishSingleFile (COMException 0x80040111 "ClassFactory cannot supply
+      # requested class" at Application.Start). Ship the folder as a ZIP.
       - name: Publish Standalone Release Binaries (win-x64)
         if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         shell: pwsh
         run: |
-          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-x64
+          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
           Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-x64/ -Force
           Compress-Archive -Path "artifacts/win-x64/*" -DestinationPath "artifacts/WinQemu-win-x64.zip" -Force
 
@@ -102,7 +118,7 @@ jobs:
         if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         shell: pwsh
         run: |
-          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-arm64
+          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
           Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-arm64/ -Force
           Compress-Archive -Path "artifacts/win-arm64/*" -DestinationPath "artifacts/WinQemu-win-arm64.zip" -Force
 

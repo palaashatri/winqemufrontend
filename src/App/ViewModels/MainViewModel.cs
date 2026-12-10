@@ -559,7 +559,10 @@ public sealed class MainViewModel : IAsyncDisposable
             vmDir = Path.Combine(Settings.VmStorageDirectory, $"{folderName}-{Guid.NewGuid().ToString("N")[..6]}");
         }
 
+        var vmDirExistedBefore = Directory.Exists(vmDir);
         VmDirectoryLayout.EnsureStructure(vmDir);
+        try
+        {
         var vm = GuestPresetCatalog.CreateVmFromPreset(preset, vmName, vmDir, isoPath, memoryMiB, vcpus, diskGiB);
 
         // Create system qcow2 disk using qemu-img if available, or create bootable fallback disk
@@ -635,6 +638,19 @@ public sealed class MainViewModel : IAsyncDisposable
         ApplyFilter();
         SelectedVm = card;
         return card;
+        }
+        catch
+        {
+            // A failed creation (e.g. Secure Boot firmware unavailable) must
+            // not leave an unlisted VM folder -- possibly containing the
+            // password-bearing seed ISO -- behind.
+            if (!vmDirExistedBefore)
+            {
+                try { Directory.Delete(vmDir, recursive: true); } catch { }
+            }
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -1029,6 +1045,19 @@ public sealed class MainViewModel : IAsyncDisposable
                 AllVms.Select(c => c.Vm).ToList(),
                 "start");
 
+            // Refuse to start a config whose stored paths point at host files
+            // outside the VM directory (crafted/imported vm.json).
+            if (!string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
+            {
+                var loadErrors = VmConfigurationStore.ValidateLoadedVmConfiguration(card.Vm, card.Vm.DirectoryPath);
+                if (loadErrors.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        "This VM's configuration points outside its own directory and was not started: " +
+                        string.Join(" ", loadErrors));
+                }
+            }
+
             if (card.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
             {
@@ -1089,7 +1118,46 @@ public sealed class MainViewModel : IAsyncDisposable
             };
         }
 
-        var spec = BuildLaunchSpecForVm(card.Vm, endpoints);
+        QemuLaunchSpec spec;
+        try
+        {
+            spec = BuildLaunchSpecForVm(card.Vm, endpoints);
+        }
+        catch (InvalidOperationException ex) when (card.Vm.Accelerator == VmAcceleratorMode.Whpx)
+        {
+            // Explicit WHPX request that cannot be honoured: fail loudly rather
+            // than silently downgrading to TCG (issue #24 / Rule 1).
+            if (swtpm is not null)
+            {
+                try { await swtpm.DisposeAsync(); } catch { }
+            }
+
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Stopped;
+            }
+
+            StatusText = $"WHPX was explicitly requested but is unavailable: {ex.Message}";
+            throw;
+        }
+        catch
+        {
+            // Any other build failure (e.g. Secure Boot firmware missing) must
+            // not leak the already-started TPM emulator or leave the card in
+            // Starting forever.
+            if (swtpm is not null)
+            {
+                try { await swtpm.DisposeAsync(); } catch { }
+            }
+
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Stopped;
+            }
+
+            throw;
+        }
+
         card.ActiveAccelerator = spec.ActiveAccelerator;
 
         ManagedVmSession session;

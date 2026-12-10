@@ -454,6 +454,11 @@ public sealed partial class VmDisplayWindow : Window
         await HandleViewportPreviewKeyAsync(e, isDown: false);
     }
 
+    private static bool IsAltGrChord(KeyRoutedEventArgs e) =>
+        e.KeyStatus.ScanCode == 0x38 &&
+        e.KeyStatus.IsExtendedKey &&
+        e.Key is VirtualKey.Menu or VirtualKey.Control;
+
     private async Task HandleViewportPreviewKeyAsync(KeyRoutedEventArgs e, bool isDown)
     {
         if (!_vncClient.IsConnected)
@@ -468,7 +473,9 @@ public sealed partial class VmDisplayWindow : Window
         var menuPressed = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
-        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete)
+        // AltGr is reported as Ctrl+Alt; forward it to the guest instead of
+        // treating it as the host-key chord.
+        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !IsAltGrChord(e))
         {
             e.Handled = true;
             _inputReleasedByHostKey = true;
@@ -598,6 +605,18 @@ public sealed partial class VmDisplayWindow : Window
         }
 
         await SendMappedPointerAsync(e, _pointerButtonMask, updateFooterStatus: _pointerButtonMask != 0);
+    }
+
+    private async void OnViewportPointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerButtonMask = 0;
+        if (!_vncClient.IsConnected)
+        {
+            return;
+        }
+
+        try { await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, 0); }
+        catch (Exception ex) { ReportActionFailure("Release pointer", ex); }
     }
 
     private async void OnViewportPointerReleased(object sender, PointerRoutedEventArgs e)

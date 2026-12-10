@@ -11,6 +11,7 @@ public sealed class VmProcessLockRecord
     public int ProcessId { get; set; }
     public DateTimeOffset ProcessStartTimeUtc { get; set; }
     public int QmpPort { get; set; }
+    public string? QmpPipeName { get; set; }
     public int? VncPort { get; set; }
     public int? SerialPort { get; set; }
     public string ActiveAccelerator { get; set; } = "tcg";

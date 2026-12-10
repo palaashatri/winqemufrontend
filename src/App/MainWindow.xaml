@@ -886,6 +886,7 @@
                                       PointerPressed="OnEmbeddedViewportPointerPressed"
                                       PointerMoved="OnEmbeddedViewportPointerMoved"
                                       PointerReleased="OnEmbeddedViewportPointerReleased"
+                                      PointerCaptureLost="OnEmbeddedViewportPointerCaptureLost"
                                       PointerWheelChanged="OnEmbeddedViewportPointerWheelChanged">
                                     <Image x:Name="EmbeddedFramebufferImage"
                                            Stretch="Uniform"

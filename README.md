@@ -87,6 +87,20 @@ Every screenshot below was captured from a live `qemu-system-<arch>` process run
 
 ---
 
+### 3. Real OS Installers Booted Under WHPX (post-audit QA)
+
+Unlike the synthetic gallery above, these are **real official installer images** booted with the managed QEMU 11.1 runtime under WHPX hardware acceleration, using machine/device configuration that mirrors WinQEMU's generated command line. They verify that QEMU + WHPX + the app's device model actually bring up genuine guest operating systems on this host. Boots were driven by the audit harness (raw QEMU invocations), not by clicking through the WinQEMU UI.
+
+| Windows 11 LTSC 21H2 Setup (`x86_64` — WHPX) | Ubuntu 24.04.4 LTS Installer (`x86_64` — WHPX) |
+|---|---|
+| ![Windows LTSC Setup](docs/qa-screenshots/real-boot/windows-ltsc-setup-w11.png) | ![Ubuntu Installer](docs/qa-screenshots/real-boot/ubuntu-24.04-installer-w11.png) |
+
+| FreeBSD 14.5-RELEASE Kernel Boot (`x86_64` — WHPX) | Alpine Linux 3.21 Login (`x86_64` — WHPX) |
+|---|---|
+| ![FreeBSD Kernel Boot](docs/qa-screenshots/real-boot/freebsd-14.5-kernel-boot-w11.png) | ![Alpine Login](docs/qa-screenshots/real-boot/alpine-3.21-login-w11.png) |
+
+---
+
 ## Build, Test & Run Commands
 
 ```powershell
@@ -101,18 +115,20 @@ dotnet test WinQemu.sln
 dotnet run --project src/App/WinQemu.App.csproj
 
 # Run the automated visual QA & multi-architecture VM boot verification tour
+# (Debug builds only: Release ignores --qa-tour and never provisions demo VMs)
 dotnet run --project src/App/WinQemu.App.csproj -- --qa-tour docs/qa-screenshots
 
-# Publish standalone self-contained single-file Release binaries locally (win-x64 / win-arm64)
-dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-x64
-dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-arm64
+# Publish standalone self-contained Release binaries locally (win-x64 / win-arm64).
+# Not single-file: WinUI 3 crashes at startup when published that way; ship the folder as a ZIP.
+dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
+dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
 ```
 
 ### Prebuilt CI & Nightly Binaries (GitHub Actions & GitLab CI)
 
-- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Pushes and PRs build and test on `windows-latest` (including the real-QEMU integration suite; QEMU is installed in CI). Release binaries are published only for scheduled nightly runs (`02:00 UTC`), tags, and pushes to `main`: those runs publish `WinQemu-win-x64.zip` and `WinQemu-win-arm64.zip` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days), smoke-launch the published exe, and then generate `SHA256SUMS.txt` and a package inventory in a separate `checksums` job from the downloaded artifact. Each ZIP contains only `WinQemu.App.exe`, `README.md`, and `THIRD_PARTY_NOTICES.md`. Packaging is currently **unpackaged single-file executables via CI artifacts — no MSIX is produced yet**, and artifacts are unsigned (no signing certificate is configured).
+- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Pushes and PRs build and test on `windows-latest` (including the real-QEMU integration suite; QEMU is installed in CI). Release binaries are published only for scheduled nightly runs (`02:00 UTC`), tags, and pushes to `main`: those runs publish `WinQemu-win-x64.zip` and `WinQemu-win-arm64.zip` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days), smoke-launch the published exe, and then generate `SHA256SUMS.txt` and a package inventory in a separate `checksums` job from the downloaded artifact. Each ZIP contains the self-contained publish folder (`WinQemu.App.exe` plus its runtime files), `README.md`, and `THIRD_PARTY_NOTICES.md`. Packaging is currently **unpackaged self-contained executables via CI artifacts — no MSIX is produced yet**, and artifacts are unsigned (no signing certificate is configured).
 - **GitLab CI Nightly Pipeline** ([`.gitlab-ci.yml`](.gitlab-ci.yml)): Configure a GitLab Windows runner (tagged `windows`) and schedule a recurring pipeline (e.g. `0 2 * * *`) to run `build:windows` -> `test:windows` -> `package:binaries`, producing downloadable `WinQemu-win-x64.zip`, `WinQemu-win-arm64.zip`, and `SHA256SUMS.txt` job artifacts (30-day expiry).
-- **Local Standalone Binaries**: Running the `dotnet publish` command above produces a single self-contained executable `artifacts/win-x64/WinQemu.App.exe` (bundling the Windows App SDK and .NET 10 runtime; download or point to QEMU in **Settings** or use the in-app **Install QEMU** button).
+- **Local Standalone Binaries**: Running the `dotnet publish` command above produces a self-contained publish folder at `artifacts/win-x64` whose entry point is `WinQemu.App.exe` (bundling the Windows App SDK and .NET 10 runtime; download or point to QEMU in **Settings** or use the in-app **Install QEMU** button).
 
 ## Documentation & Specifications
 

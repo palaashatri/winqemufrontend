@@ -258,6 +258,24 @@ public sealed class SnapshotManager
         }
         else
         {
+            // Preflight every disk before touching any of them: restoring disk
+            // 1 and then failing on disk 2 would leave mixed disk states.
+            var missing = new List<string>();
+            foreach (var disk in qcow2Disks)
+            {
+                var inspection = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
+                if (!inspection.Snapshots.Any(s => string.Equals(s.Name, record.Tag, StringComparison.Ordinal)))
+                {
+                    missing.Add(disk.Path);
+                }
+            }
+
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Snapshot '{record.DisplayName}' ({record.Tag}) is missing on {missing.Count} disk(s): {string.Join(", ", missing)}. Nothing was restored.");
+            }
+
             foreach (var disk in qcow2Disks)
             {
                 await qemuImg.ApplySnapshotAsync(disk.Path, record.Tag, cancellationToken).ConfigureAwait(false);

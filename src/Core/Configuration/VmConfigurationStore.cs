@@ -363,8 +363,24 @@ public sealed class VmConfigurationStore
         CancellationToken cancellationToken)
     {
         var results = new List<DependentRebaseRecord>();
-        var parentDir = Path.GetDirectoryName(oldDir);
-        if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+
+        // Scan both the old and the new library root recursively: a linked
+        // clone may live under a different library directory than its base.
+        var scanRoots = new List<string>();
+        var oldParent = Path.GetDirectoryName(oldDir);
+        if (!string.IsNullOrWhiteSpace(oldParent) && Directory.Exists(oldParent))
+        {
+            scanRoots.Add(oldParent);
+        }
+
+        var newParent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(newDir));
+        if (!string.IsNullOrWhiteSpace(newParent) && Directory.Exists(newParent) &&
+            !scanRoots.Contains(newParent, StringComparer.OrdinalIgnoreCase))
+        {
+            scanRoots.Add(newParent);
+        }
+
+        if (scanRoots.Count == 0)
         {
             return results;
         }
@@ -372,7 +388,9 @@ public sealed class VmConfigurationStore
         var targetDiskPaths = vm.Storage
             .Where(d => !string.Equals(d.Media, "cdrom", StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(d.Path))
-            .Select(d => Path.GetFullPath(d.Path))
+            .Select(d => Path.IsPathRooted(d.Path)
+                ? Path.GetFullPath(d.Path)
+                : Path.GetFullPath(Path.Combine(oldDir, d.Path)))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (targetDiskPaths.Count == 0)
         {
@@ -380,7 +398,7 @@ public sealed class VmConfigurationStore
         }
 
         string? qemuImgPath = null;
-        foreach (var siblingDir in Directory.EnumerateDirectories(parentDir))
+        foreach (var siblingDir in EnumerateVmDirectories(scanRoots, maxDepth: 4))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var siblingFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(siblingDir));
@@ -423,23 +441,26 @@ public sealed class VmConfigurationStore
                     }
                 }
 
+                var diskPath = Path.IsPathRooted(disk.Path)
+                    ? Path.GetFullPath(disk.Path)
+                    : Path.GetFullPath(Path.Combine(siblingFull, disk.Path ?? string.Empty));
                 if (matchedBase is null &&
                     !string.Equals(disk.Media, "cdrom", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(disk.Path) &&
                     (string.Equals(disk.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
                      disk.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase)) &&
-                    File.Exists(disk.Path))
+                    File.Exists(diskPath))
                 {
                     qemuImgPath ??= ResolveQemuImgExecutablePath();
                     if (qemuImgPath is not null)
                     {
-                        var backing = await TryGetQemuImgBackingFileAsync(qemuImgPath, Path.GetFullPath(disk.Path), cancellationToken)
+                        var backing = await TryGetQemuImgBackingFileAsync(qemuImgPath, diskPath, cancellationToken)
                             .ConfigureAwait(false);
                         if (!string.IsNullOrWhiteSpace(backing))
                         {
                             var resolved = Path.IsPathRooted(backing)
                                 ? Path.GetFullPath(backing)
-                                : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(disk.Path))!, backing));
+                                : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(diskPath)!, backing));
                             if (targetDiskPaths.Contains(resolved))
                             {
                                 matchedBase = resolved;
@@ -458,7 +479,7 @@ public sealed class VmConfigurationStore
                 results.Add(new DependentRebaseRecord(
                     Vm: siblingVm,
                     Disk: disk,
-                    OverlayPath: Path.IsPathRooted(disk.Path) ? Path.GetFullPath(disk.Path) : Path.GetFullPath(Path.Combine(siblingFull, disk.Path)),
+                    OverlayPath: diskPath,
                     OldBasePath: matchedBase,
                     NewBasePath: newBasePath,
                     OriginalParentBackingFilePath: disk.ParentBackingFilePath));
@@ -574,7 +595,7 @@ public sealed class VmConfigurationStore
             await entryStream.WriteAsync(jsonBytes, cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (var file in Directory.EnumerateFiles(vmDir, "*", SearchOption.AllDirectories))
+        foreach (var file in EnumerateFilesWithoutLinks(vmDir))
         {
             var fileName = Path.GetFileName(file);
             if (seedFull is not null && string.Equals(Path.GetFullPath(file), seedFull, StringComparison.OrdinalIgnoreCase))
@@ -603,6 +624,90 @@ public sealed class VmConfigurationStore
             await using var destStream = entry.Open();
             await using var srcStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             await srcStream.CopyToAsync(destStream, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Yields directories that contain a vm.json, breadth-first, bounded by
+    /// <paramref name="maxDepth"/> and skipping reparse points.
+    /// </summary>
+    private static IEnumerable<string> EnumerateVmDirectories(IReadOnlyList<string> roots, int maxDepth)
+    {
+        var pending = new Queue<(string Directory, int Depth)>();
+        foreach (var root in roots)
+        {
+            pending.Enqueue((root, 0));
+        }
+
+        while (pending.Count > 0)
+        {
+            var (directory, depth) = pending.Dequeue();
+            if (File.Exists(VmDirectoryLayout.GetConfigPath(directory)))
+            {
+                yield return directory;
+            }
+
+            if (depth >= maxDepth)
+            {
+                continue;
+            }
+
+            IEnumerable<string> children;
+            try
+            {
+                children = Directory.EnumerateDirectories(directory);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                try
+                {
+                    if (!File.GetAttributes(child).HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        pending.Enqueue((child, depth + 1));
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enumerates regular files below <paramref name="root"/> without
+    /// following junctions/symlinks and without including link entries: the
+    /// TPM/log export exclusion is name-based, so a link could otherwise
+    /// smuggle excluded content out under a different name.
+    /// </summary>
+    private static IEnumerable<string> EnumerateFilesWithoutLinks(string root)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(dir))
+            {
+                var attrs = File.GetAttributes(entry);
+                if (attrs.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    continue;
+                }
+
+                if (attrs.HasFlag(FileAttributes.Directory))
+                {
+                    pending.Push(entry);
+                }
+                else
+                {
+                    yield return entry;
+                }
+            }
         }
     }
 
@@ -650,9 +755,18 @@ public sealed class VmConfigurationStore
                     }
 
                     // Strip any residual lock file (mirror the exporter, issue #29).
-                    if (string.Equals(Path.GetFileName(entry.FullName.Replace('/', '\\')), VmDirectoryLayout.LockFileName, StringComparison.OrdinalIgnoreCase))
+                    // Win32 strips trailing dots/spaces at create time, so
+                    // "vm.lock.json. " would still land as vm.lock.json.
+                    var entryLeaf = Path.GetFileName(entry.FullName.Replace('/', '\\')).TrimEnd('.', ' ');
+                    if (string.Equals(entryLeaf, VmDirectoryLayout.LockFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
+                    }
+
+                    if (!string.Equals(entryLeaf, Path.GetFileName(entry.FullName.Replace('/', '\\')), StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException(
+                            $"Archive entry '{entry.FullName}' has a trailing dot or space in its name, which Windows would silently rename on extraction.");
                     }
 
                     // Protect against Zip-Slip path traversal (§56)
@@ -839,13 +953,6 @@ public sealed class VmConfigurationStore
                 continue;
             }
 
-            var isQcow2 = string.Equals(disk.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
-                          disk.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase);
-            if (!isQcow2)
-            {
-                continue;
-            }
-
             var diskFull = Path.IsPathRooted(disk.Path)
                 ? Path.GetFullPath(disk.Path)
                 : Path.GetFullPath(Path.Combine(extractFull, disk.Path));
@@ -854,27 +961,71 @@ public sealed class VmConfigurationStore
                 continue;
             }
 
+            // Trust content, not the declared format or extension: a qcow2
+            // image renamed to disk.img with Format="" is opened as qcow2 by
+            // the builder (empty format defaults to qcow2).
+            if (!HasQcow2Magic(diskFull))
+            {
+                continue;
+            }
+
             if (qemuImgPath is null)
             {
-                warnings.Add($"qemu-img unavailable; embedded backing file of '{diskFull}' was not inspected during import.");
-                continue;
-            }
-
-            var backing = await TryGetQemuImgBackingFileAsync(qemuImgPath, diskFull, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(backing))
-            {
-                continue;
-            }
-
-            var resolved = Path.IsPathRooted(backing)
-                ? Path.GetFullPath(backing)
-                : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(diskFull)!, backing));
-            if (!IsUnderDirectory(extractFull, resolved))
-            {
+                // Fail closed: an uninspectable qcow2 could hide a backing
+                // reference to any host file.
                 throw new InvalidDataException(
-                    $"Imported qcow2 disk '{diskFull}' has an embedded backing file outside the package: '{resolved}'. " +
-                    "Refusing to import a linked overlay that references a host file.");
+                    $"Imported package contains the qcow2 image '{diskFull}' but qemu-img is not available to verify its backing chain. " +
+                    "Install QEMU (Settings > Install QEMU) and retry the import.");
             }
+
+            // Walk the whole chain, not just the first level.
+            var current = diskFull;
+            for (var depth = 0; depth < 16; depth++)
+            {
+                var backing = await TryGetQemuImgBackingFileAsync(qemuImgPath, current, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(backing))
+                {
+                    break;
+                }
+
+                var resolved = Path.IsPathRooted(backing)
+                    ? Path.GetFullPath(backing)
+                    : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(current)!, backing));
+                if (!IsUnderDirectory(extractFull, resolved))
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' has an embedded backing file outside the package: '{resolved}'. " +
+                        "Refusing to import a linked overlay that references a host file.");
+                }
+
+                if (!File.Exists(resolved))
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' references backing file '{resolved}' that is missing from the package.");
+                }
+
+                current = resolved;
+            }
+        }
+    }
+
+    private static bool HasQcow2Magic(string filePath)
+    {
+        try
+        {
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> magic = stackalloc byte[4];
+            if (stream.Read(magic) != 4)
+            {
+                return false;
+            }
+
+            return magic[0] == (byte)'Q' && magic[1] == (byte)'F' &&
+                   magic[2] == (byte)'I' && magic[3] == 0xfb;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1128,6 +1279,33 @@ public sealed class VmConfigurationStore
                     disk.Path = candidateInDisks;
                 }
             }
+        }
+
+        // Resolve every other stored path type against the VM directory too;
+        // otherwise relative values silently resolve against the process CWD
+        // later (e.g. seed media, kernel/initrd, custom firmware files).
+        string? ResolveRelative(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return path;
+            }
+
+            return Path.IsPathRooted(path) ? path : Path.GetFullPath(Path.Combine(vmDir, path));
+        }
+
+        foreach (var disk in vm.Storage)
+        {
+            disk.ParentBackingFilePath = ResolveRelative(disk.ParentBackingFilePath);
+        }
+
+        vm.Boot.DirectKernelPath = ResolveRelative(vm.Boot.DirectKernelPath);
+        vm.Boot.InitrdPath = ResolveRelative(vm.Boot.InitrdPath);
+        vm.Firmware.CustomCodePath = ResolveRelative(vm.Firmware.CustomCodePath);
+        vm.Firmware.CustomVarsTemplatePath = ResolveRelative(vm.Firmware.CustomVarsTemplatePath);
+        if (vm.Integration?.UnattendedInstall is { } unattended)
+        {
+            unattended.GeneratedSeedMediaPath = ResolveRelative(unattended.GeneratedSeedMediaPath);
         }
 
         if (!string.IsNullOrWhiteSpace(vm.Firmware.VarsFilePath) && !Path.IsPathRooted(vm.Firmware.VarsFilePath))

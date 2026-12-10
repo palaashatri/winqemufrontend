@@ -43,16 +43,18 @@ public sealed record QemuLaunchSpec(
     public bool StartsPausedForSerialAttach { get; init; }
 
     /// <summary>
-    /// Per-boot VNC password generated for an embedded VNC display (in-memory
-    /// only; never persisted or logged). Null when VNC is not embedded or the
-    /// secret could not be prepared.
+    /// Per-boot VNC password for an embedded VNC display, held in memory and
+    /// never logged. The process manager writes it to
+    /// <see cref="VncPasswordFilePath"/> immediately before QEMU starts and
+    /// deletes that file once the launch attempt ends. Null when VNC is not
+    /// embedded.
     /// </summary>
     public string? VncPassword { get; init; }
 
     /// <summary>
     /// Path of the secret file QEMU reads the VNC password from at startup
-    /// (keeps the password out of argv). The process manager deletes it once
-    /// the guest is running.
+    /// (keeps the password out of argv). Written by the process manager, not
+    /// by <see cref="QemuCommandBuilder.Build"/>.
     /// </summary>
     public string? VncPasswordFilePath { get; init; }
 }
@@ -374,7 +376,9 @@ public static class QemuCommandBuilder
             args.Add("-S");
         }
 
-        if (vm.Security.EnableGdbStub && vm.Developer.GdbPort > 0)
+        // The hardware editor persists the toggle on Developer; Security is the
+        // newer home for it. Honour either so the checkbox is never a no-op.
+        if ((vm.Security.EnableGdbStub || vm.Developer.EnableGdbStub) && vm.Developer.GdbPort > 0)
         {
             args.Add("-gdb");
             args.Add($"tcp:127.0.0.1:{vm.Developer.GdbPort}");
@@ -489,12 +493,56 @@ public static class QemuCommandBuilder
             }
 
             if (arg.Contains("0.0.0.0", StringComparison.OrdinalIgnoreCase) ||
-                arg.Contains("[::]", StringComparison.OrdinalIgnoreCase))
+                arg.Contains("[::]", StringComparison.OrdinalIgnoreCase) ||
+                HasWildcardOrEmptyHostFwd(arg))
             {
-                warnings.Add($"Argument '{arg}' binds to a wildcard interface, which exposes VM services outside localhost (§10, §56).");
+                warnings.Add($"Argument '{arg}' binds to a wildcard or empty host interface, which exposes VM services outside localhost (§10, §56).");
             }
         }
         return warnings;
+    }
+
+    /// <summary>
+    /// Detects hostfwd forms whose host part is empty or a wildcard, e.g.
+    /// "-netdev user,id=n0,hostfwd=tcp::2222-:22" (empty host means 0.0.0.0)
+    /// or hostfwd=udp:*:5353-:53. QEMU parses the host as everything between
+    /// the protocol colon and the final port-colon.
+    /// </summary>
+    private static bool HasWildcardOrEmptyHostFwd(string arg)
+    {
+        var index = 0;
+        while ((index = arg.IndexOf("hostfwd=", index, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            var valueStart = index + "hostfwd=".Length;
+            var valueEnd = arg.IndexOf(',', valueStart);
+            var value = valueEnd < 0 ? arg[valueStart..] : arg[valueStart..valueEnd];
+
+            var protoColon = value.IndexOf(':');
+            if (protoColon > 0)
+            {
+                var afterProto = value[(protoColon + 1)..];
+                string host;
+                if (afterProto.StartsWith('['))
+                {
+                    var close = afterProto.IndexOf(']');
+                    host = close >= 0 ? afterProto[1..close] : afterProto[1..];
+                }
+                else
+                {
+                    var hostColon = afterProto.IndexOf(':');
+                    host = hostColon >= 0 ? afterProto[..hostColon] : afterProto;
+                }
+
+                if (string.IsNullOrWhiteSpace(host) || host is "*" or "0.0.0.0" or "::")
+                {
+                    return true;
+                }
+            }
+
+            index = valueStart;
+        }
+
+        return false;
     }
 
     private static bool RequiresSmmForSecureBoot(VirtualMachine vm, QemuFirmwareResolution? firmware)
@@ -719,11 +767,19 @@ public static class QemuCommandBuilder
 
             diskIndex++;
             var diskBootIdx = (dev.IsBootDrive ? diskOrderBase : diskOrderBase + 5) + diskIndex;
+            var requestedFormat = string.IsNullOrWhiteSpace(dev.Format) ? "qcow2" : dev.Format.Trim().ToLowerInvariant();
+            if (requestedFormat == "vhd")
+            {
+                // QEMU's name for the VHD container is "vpc"; keep accepting
+                // the legacy "vhd" spelling from older vm.json files.
+                requestedFormat = "vpc";
+            }
+
             var format = RequireAllowedDriveValue(
-                string.IsNullOrWhiteSpace(dev.Format) ? "qcow2" : dev.Format.Trim().ToLowerInvariant(),
+                requestedFormat,
                 dev.Format,
                 "storage drive Format",
-                ["qcow2", "raw", "vhd", "vhdx", "vmdk"]);
+                ["qcow2", "raw", "vpc", "vhdx", "vmdk"]);
             var cache = RequireAllowedDriveValue(
                 string.IsNullOrWhiteSpace(dev.CacheMode) ? "writeback" : dev.CacheMode.Trim().ToLowerInvariant(),
                 dev.CacheMode,
@@ -899,11 +955,17 @@ public static class QemuCommandBuilder
                     var proto = string.Equals(rule.Protocol, "udp", StringComparison.OrdinalIgnoreCase) ? "udp" : "tcp";
                     // Bind only to loopback for security; anything else is substituted with 127.0.0.1.
                     var rawBind = rule.HostBindAddress?.Trim();
-                    var bindAddr = !string.IsNullOrWhiteSpace(rawBind) &&
-                                   IPAddress.TryParse(rawBind, out var bindIp) &&
-                                   IPAddress.IsLoopback(bindIp)
-                        ? bindIp.ToString()
-                        : "127.0.0.1";
+                    var bindAddr = "127.0.0.1";
+                    if (!string.IsNullOrWhiteSpace(rawBind) &&
+                        IPAddress.TryParse(rawBind.Trim('[', ']'), out var bindIp) &&
+                        IPAddress.IsLoopback(bindIp))
+                    {
+                        // QEMU's Windows hostfwd rejects IPv6 literals (even
+                        // bracketed), so IPv6 loopback is canonicalized to IPv4.
+                        bindAddr = bindIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                            ? bindIp.ToString()
+                            : "127.0.0.1";
+                    }
                     netdevSpec.Append($",hostfwd={proto}:{EscapeQemuCommaValue(bindAddr)}:{rule.HostPort}-:{rule.GuestPort}");
                 }
 
@@ -1166,29 +1228,22 @@ public static class QemuCommandBuilder
         }
 
         var password = new string(chars);
-        try
-        {
-            string filePath;
-            if (!string.IsNullOrWhiteSpace(vm.DirectoryPath) && Directory.Exists(vm.DirectoryPath))
-            {
-                var securityDir = Path.Combine(vm.DirectoryPath, "security");
-                Directory.CreateDirectory(securityDir);
-                filePath = Path.Combine(securityDir, "vnc-password.txt");
-            }
-            else
-            {
-                filePath = Path.Combine(Path.GetTempPath(), $"winqemu-vnc-{Guid.NewGuid():N}.pw");
-            }
 
-            File.WriteAllText(filePath, password);
-            return (password, filePath);
-        }
-        catch
+        // Unique per launch: a shared file would let concurrent starts read
+        // each other's password. The file itself is written by the process
+        // manager immediately before QEMU starts and deleted afterwards --
+        // a Build (including hardware-editor previews) must not touch disk.
+        string filePath;
+        if (!string.IsNullOrWhiteSpace(vm.DirectoryPath) && Directory.Exists(vm.DirectoryPath))
         {
-            // Secret preparation is best-effort: callers fall back to a
-            // passwordless loopback VNC display rather than failing the build.
-            return null;
+            filePath = Path.Combine(vm.DirectoryPath, "security", $"vnc-password-{Guid.NewGuid():N}.txt");
         }
+        else
+        {
+            filePath = Path.Combine(Path.GetTempPath(), $"winqemu-vnc-{Guid.NewGuid():N}.pw");
+        }
+
+        return (password, filePath);
     }
 
     private static void ValidateAdvancedArgsOrThrow(

@@ -110,6 +110,7 @@
                       PointerPressed="OnViewportPointerPressed"
                       PointerMoved="OnViewportPointerMoved"
                       PointerReleased="OnViewportPointerReleased"
+                      PointerCaptureLost="OnViewportPointerCaptureLost"
                       PointerWheelChanged="OnViewportPointerWheelChanged">
                     <Image x:Name="FramebufferImage"
                            Stretch="Uniform"

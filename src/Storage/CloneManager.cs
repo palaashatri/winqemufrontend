@@ -242,7 +242,7 @@ public sealed class CloneManager
         var targetDiskPaths = targetVm.Storage
             .Where(d => string.Equals(d.Media, "disk", StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(d.Path))
-            .Select(d => Path.GetFullPath(d.Path))
+            .Select(d => ResolveDiskPath(d.Path, targetVm.DirectoryPath)!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (targetDiskPaths.Count == 0)
@@ -269,22 +269,23 @@ public sealed class CloneManager
             var isDependent = false;
             foreach (var disk in otherVm.Storage)
             {
-                if (!string.IsNullOrWhiteSpace(disk.ParentBackingFilePath) &&
-                    targetDiskPaths.Contains(Path.GetFullPath(disk.ParentBackingFilePath)))
+                var fieldBacking = ResolveDiskPath(disk.ParentBackingFilePath, otherVm.DirectoryPath);
+                if (fieldBacking is not null && targetDiskPaths.Contains(fieldBacking))
                 {
                     isDependent = true;
                     break;
                 }
 
+                var diskPath = ResolveDiskPath(disk.Path, otherVm.DirectoryPath);
                 if (qemuImg is not null &&
                     string.Equals(disk.Media, "disk", StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrWhiteSpace(disk.Path) &&
-                    File.Exists(disk.Path))
+                    diskPath is not null &&
+                    File.Exists(diskPath))
                 {
                     string? backing = null;
                     try
                     {
-                        backing = await qemuImg.GetBackingFileAsync(Path.GetFullPath(disk.Path), cancellationToken)
+                        backing = await qemuImg.GetBackingFileAsync(diskPath, cancellationToken)
                             .ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
@@ -318,6 +319,26 @@ public sealed class CloneManager
         }
     }
 
+    /// <summary>
+    /// Resolves a disk-related path against the owning VM's directory (not the
+    /// process working directory): imported configs may store relative paths.
+    /// </summary>
+    public static string? ResolveDiskPath(string? path, string? vmDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        if (Path.IsPathRooted(path))
+        {
+            return Path.GetFullPath(path);
+        }
+
+        var baseDirectory = !string.IsNullOrWhiteSpace(vmDirectory) ? vmDirectory : Environment.CurrentDirectory;
+        return Path.GetFullPath(Path.Combine(baseDirectory, path));
+    }
+
     public static IReadOnlyList<DiskDependencyNode> BuildDependencyGraph(IReadOnlyList<VirtualMachine> allVms)
     {
         var nodesByPath = new Dictionary<string, DiskDependencyNode>(StringComparer.OrdinalIgnoreCase);
@@ -326,10 +347,8 @@ public sealed class CloneManager
         {
             foreach (var disk in vm.Storage.Where(d => d.Media == "disk" && !string.IsNullOrWhiteSpace(d.Path)))
             {
-                var fullPath = Path.GetFullPath(disk.Path);
-                var parentPath = !string.IsNullOrWhiteSpace(disk.ParentBackingFilePath)
-                    ? Path.GetFullPath(disk.ParentBackingFilePath)
-                    : null;
+                var fullPath = ResolveDiskPath(disk.Path, vm.DirectoryPath)!;
+                var parentPath = ResolveDiskPath(disk.ParentBackingFilePath, vm.DirectoryPath);
 
                 nodesByPath[fullPath] = new DiskDependencyNode
                 {

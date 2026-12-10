@@ -265,8 +265,11 @@ public sealed class QemuImgClient
             stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
             await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            var stdout = await stdoutTask.ConfigureAwait(false);
-            var stderr = await stderrTask.ConfigureAwait(false);
+            // A surviving grandchild can keep the pipes open after qemu-img
+            // exits; bound the drain by the same timeout instead of waiting
+            // forever for EOF.
+            var stdout = await stdoutTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var stderr = await stderrTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
 
             if (proc.ExitCode != 0)
             {
