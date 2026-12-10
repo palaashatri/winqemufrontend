@@ -624,7 +624,11 @@ public sealed class ManagedVmSession : IAsyncDisposable
 
     private async Task ConnectSerialConsoleLoopAsync(int port, CancellationToken cancellationToken)
     {
-        var backoffMs = 250;
+        // Start polling fast: QEMU socket chardevs do not replay output written
+        // before a client connects, and a guest can emit its boot banner within
+        // the first second. The pre-retry loop connected once at +150ms and
+        // usually won that race; 50ms initial backoff preserves it.
+        var backoffMs = 50;
         while (!cancellationToken.IsCancellationRequested)
         {
             TcpClient? client = null;
@@ -642,7 +646,7 @@ public sealed class ManagedVmSession : IAsyncDisposable
                 _serialClient = client;
                 _serialStream = client.GetStream();
                 IsSerialConnected = true;
-                backoffMs = 250;
+                backoffMs = 50;
 
                 var buffer = new byte[2048];
                 var stream = _serialStream;
@@ -800,50 +804,40 @@ public sealed class QemuProcessManager : IAsyncDisposable
         try { return process.HasExited; } catch { return true; }
     }
 
-    private static string GenerateVncPassword()
-    {
-        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
-        var chars = new char[20];
-        for (var i = 0; i < chars.Length; i++)
-        {
-            chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
-        }
-
-        return new string(chars);
-    }
-
-    private static async Task TrySetVncPasswordAsync(
+    private static async Task WaitForSerialConnectedAsync(
         ManagedVmSession session,
-        QmpClient qmpClient,
+        TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        if (session.LaunchSpec.Endpoints.VncPort is not > 0)
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (!session.IsSerialConnected && DateTimeOffset.UtcNow < deadline)
         {
-            return;
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
         }
 
-        try
+        if (!session.IsSerialConnected)
         {
-            var password = GenerateVncPassword();
-            session.VncPassword = password;
-            var args = new JsonObject
-            {
-                ["protocol"] = "vnc",
-                ["password"] = password
-            };
-            await qmpClient.ExecuteAsync("set-password", args, timeout: TimeSpan.FromSeconds(5), cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            session.VncPassword = null;
             try
             {
-                session.AppendLog("WARNING", $"Failed to set VNC password ({ex.GetType().Name}); continuing without a VNC password.");
+                session.AppendLog("WARNING", "Serial console did not connect before guest start; continuing without pre-boot serial capture.");
             }
             catch
             {
             }
+        }
+    }
+
+    private static void TryDeleteVncPasswordFile(QemuLaunchSpec launchSpec)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(launchSpec.VncPasswordFilePath))
+            {
+                File.Delete(launchSpec.VncPasswordFilePath);
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -934,6 +928,7 @@ public sealed class QemuProcessManager : IAsyncDisposable
 
         var qmpClient = new QmpClient();
         var session = new ManagedVmSession(vm, launchSpec, proc, qmpClient, logRotator, lockHandle, companionResource);
+        session.VncPassword = launchSpec.VncPassword;
         session.AttachProcessStreamsAndEvents();
         TrackSession(session);
 
@@ -1003,18 +998,41 @@ public sealed class QemuProcessManager : IAsyncDisposable
             }
 
             var status = await qmpClient.QueryStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (launchSpec.StartsPausedForSerialAttach &&
+                string.Equals(status.Status, "prelaunch", StringComparison.OrdinalIgnoreCase))
+            {
+                // Guest is paused before its first instruction (-S). Attach the
+                // serial console first -- QEMU socket chardevs drop output
+                // written before a client connects, and fast-booting guests
+                // emit their banner within the first second -- then continue
+                // the guest. (The VNC password is already configured via the
+                // builder's secret object; see QemuCommandBuilder.)
+                await WaitForSerialConnectedAsync(session, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                await qmpClient.ExecuteAsync("cont", null, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    status = await qmpClient.QueryStatusAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
             session.StartupHandshakeCompleted = true;
             var mappedState = session.StateMachine.MapQmpRunState(status.Status);
             session.StateMachine.TransitionTo(
                 mappedState == VmState.Starting ? VmState.Running : mappedState,
                 $"QMP connected ({status.Status})");
 
-            await TrySetVncPasswordAsync(session, qmpClient, cancellationToken).ConfigureAwait(false);
+            // QEMU has read the VNC secret file during startup; remove it now
+            // that the handshake succeeded (the password lives only in memory).
+            TryDeleteVncPasswordFile(launchSpec);
 
             return session;
         }
         catch (Exception ex)
         {
+            TryDeleteVncPasswordFile(launchSpec);
             int? exitCode = null;
             try
             {
@@ -1200,7 +1218,10 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 mappedState == VmState.Starting ? VmState.Running : mappedState,
                 $"Reattached to running QEMU process PID {lockRecord.ProcessId} ({status.Status})");
 
-            await TrySetVncPasswordAsync(session, qmpClient, cancellationToken).ConfigureAwait(false);
+            // Reattached VMs keep whatever VNC password their original process
+            // was started with; it is not recoverable here (the secret file was
+            // deleted after that start), so VncPassword stays null and the
+            // display surface reports the auth failure honestly.
 
             TrackSession(session);
             return session;

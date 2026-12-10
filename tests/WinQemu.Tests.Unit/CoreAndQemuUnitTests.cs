@@ -124,7 +124,11 @@ public sealed class CoreAndQemuUnitTests
         Assert.Contains("whpx,kernel-irqchip=off", spec.ArgumentList);
         Assert.Contains("q35,acpi=on,smm=on", spec.ArgumentList);
         Assert.Contains("driver=cfi.pflash01,property=secure,value=on", spec.ArgumentList);
-        Assert.Contains("127.0.0.1:15", spec.ArgumentList); // VNC display 15 (5915 - 5900)
+        Assert.Contains("127.0.0.1:15,password-secret=vncsecret", spec.ArgumentList); // VNC display 15 (5915 - 5900), password-protected
+        Assert.Contains(spec.ArgumentList, a => a.StartsWith("secret,id=vncsecret,file=", StringComparison.Ordinal));
+        Assert.False(string.IsNullOrWhiteSpace(spec.VncPassword));
+        Assert.False(string.IsNullOrWhiteSpace(spec.VncPasswordFilePath));
+        Assert.DoesNotContain(spec.ArgumentList, a => a.Contains(spec.VncPassword!, StringComparison.Ordinal));
         Assert.Contains("tcp:127.0.0.1:44100,server=on,wait=off", spec.ArgumentList);
         Assert.Contains("tpm-crb,tpmdev=tpm0", spec.ArgumentList);
 

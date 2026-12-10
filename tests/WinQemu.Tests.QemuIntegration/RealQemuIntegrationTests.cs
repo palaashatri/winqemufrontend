@@ -157,7 +157,7 @@ public sealed class RealQemuIntegrationTests
 
             // Connect VNC client and verify real framebuffer updates arrive
             await using var vnc = new RfbVncClient();
-            await vnc.ConnectLocalhostAsync(endpoints.VncPort!.Value);
+            await vnc.ConnectLocalhostAsync(endpoints.VncPort!.Value, password: session.VncPassword);
             await Task.Delay(600);
             Assert.True(vnc.FramebufferWidth > 0);
             Assert.True(vnc.FramebufferHeight > 0);
@@ -320,6 +320,8 @@ public sealed class RealQemuIntegrationTests
         var testRoot = Path.Combine(Path.GetTempPath(), $"winqemu-vnc-kbd-{Guid.NewGuid():N}");
         Directory.CreateDirectory(testRoot);
 
+        ManagedVmSession? session = null;
+        QemuProcessManager? procManager = null;
         try
         {
             var isoPath = Path.Combine(testRoot, "interactive-boot.iso");
@@ -350,12 +352,12 @@ public sealed class RealQemuIntegrationTests
             var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(vm);
             var spec = QemuCommandBuilder.Build(vm, runtime.QemuSystemX86_64Path, capabilities: null, isWhpxWorking: false, endpoints);
 
-            await using var procManager = new QemuProcessManager();
-            var session = await procManager.StartVmAsync(vm, spec);
+            procManager = new QemuProcessManager();
+            session = await procManager.StartVmAsync(vm, spec);
             Assert.Equal(VmState.Running, session.StateMachine.State);
 
             await using var vnc = new RfbVncClient();
-            await vnc.ConnectLocalhostAsync(endpoints.VncPort!.Value);
+            await vnc.ConnectLocalhostAsync(endpoints.VncPort!.Value, password: session.VncPassword);
 
             var readyDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(12);
             while (DateTimeOffset.UtcNow < readyDeadline &&
@@ -389,6 +391,11 @@ public sealed class RealQemuIntegrationTests
         }
         finally
         {
+            // Always stop the guest, even when an assert above failed: a
+            // leaked QEMU keeps inherited stdout handles open and hangs the
+            // surrounding test pipeline long after the testhost has exited.
+            try { if (session is not null) await session.ForceStopAsync(); } catch { }
+            try { if (procManager is not null) await procManager.DisposeAsync(); } catch { }
             try { Directory.Delete(testRoot, recursive: true); } catch { }
         }
     }

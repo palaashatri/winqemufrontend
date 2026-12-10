@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using WinQemu.Core.Models;
 using WinQemu.Qemu.Capabilities;
@@ -30,7 +31,31 @@ public sealed record QemuLaunchSpec(
     string WorkingDirectory,
     string ActiveAccelerator,
     QemuRuntimeEndpoints Endpoints,
-    string FormattedCommandLine);
+    string FormattedCommandLine)
+{
+    /// <summary>
+    /// True when QEMU was started paused (-S) solely so the serial console
+    /// client can attach before the guest emits boot output (socket chardevs
+    /// drop pre-connect output). The process manager waits for the serial
+    /// connection, then issues QMP "cont". Never set when the user explicitly
+    /// requested PauseAtStartup -- that pause is theirs to release.
+    /// </summary>
+    public bool StartsPausedForSerialAttach { get; init; }
+
+    /// <summary>
+    /// Per-boot VNC password generated for an embedded VNC display (in-memory
+    /// only; never persisted or logged). Null when VNC is not embedded or the
+    /// secret could not be prepared.
+    /// </summary>
+    public string? VncPassword { get; init; }
+
+    /// <summary>
+    /// Path of the secret file QEMU reads the VNC password from at startup
+    /// (keeps the password out of argv). The process manager deletes it once
+    /// the guest is running.
+    /// </summary>
+    public string? VncPasswordFilePath { get; init; }
+}
 
 public static class QemuCommandBuilder
 {
@@ -262,7 +287,19 @@ public static class QemuCommandBuilder
         AppendNetworkArguments(args, vm, capabilities);
 
         // 11. Graphics & Display Transport (§28, §29)
-        AppendGraphicsArguments(args, vm, capabilities, endpoints);
+        string? vncPassword = null;
+        string? vncPasswordFilePath = null;
+        if (vm.Graphics.Transport == VmDisplayTransport.VncEmbedded && endpoints.VncPort is >= 5900)
+        {
+            var secret = TryCreateVncPasswordSecret(vm);
+            if (secret is { } created)
+            {
+                vncPassword = created.Password;
+                vncPasswordFilePath = created.FilePath;
+            }
+        }
+
+        AppendGraphicsArguments(args, vm, capabilities, endpoints, vncPasswordFilePath);
 
         // 12. Audio (§33)
         AppendAudioArguments(args, vm, capabilities);
@@ -329,7 +366,10 @@ public static class QemuCommandBuilder
             }
         }
 
-        if (vm.Boot.PauseAtStartup)
+        var pauseForSerialAttach = vm.Developer.EnableSerialConsole &&
+                                   endpoints.SerialPort is > 0 &&
+                                   !vm.Boot.PauseAtStartup;
+        if (vm.Boot.PauseAtStartup || pauseForSerialAttach)
         {
             args.Add("-S");
         }
@@ -360,7 +400,12 @@ public static class QemuCommandBuilder
             WorkingDirectory: workingDir,
             ActiveAccelerator: activeAccel,
             Endpoints: endpoints,
-            FormattedCommandLine: FormatCommandLineForDisplay(executablePath, args));
+            FormattedCommandLine: FormatCommandLineForDisplay(executablePath, args))
+        {
+            StartsPausedForSerialAttach = pauseForSerialAttach,
+            VncPassword = vncPassword,
+            VncPasswordFilePath = vncPasswordFilePath
+        };
     }
 
     public static QemuRuntimeEndpoints AllocateLocalEndpoints(VirtualMachine vm)
@@ -883,7 +928,8 @@ public static class QemuCommandBuilder
         List<string> args,
         VirtualMachine vm,
         QemuTargetCapabilities? capabilities,
-        QemuRuntimeEndpoints endpoints)
+        QemuRuntimeEndpoints endpoints,
+        string? vncPasswordFilePath = null)
     {
         var gpu = vm.Graphics.GpuModel;
         if (!string.IsNullOrWhiteSpace(gpu) && !string.Equals(gpu, "none", StringComparison.OrdinalIgnoreCase))
@@ -927,8 +973,23 @@ public static class QemuCommandBuilder
                 var displayIndex = endpoints.VncPort.Value - 5900;
                 args.Add("-display");
                 args.Add("none");
-                args.Add("-vnc");
-                args.Add($"127.0.0.1:{displayIndex}");
+                if (vncPasswordFilePath is not null)
+                {
+                    // QEMU 11 removed the QMP/HMP set-password commands; the
+                    // supported mechanism is a secret object referenced by the
+                    // VNC display. The file= form keeps the password out of
+                    // argv (visible to other local users via process queries).
+                    args.Add("-object");
+                    args.Add($"secret,id=vncsecret,file={EscapeQemuCommaValue(vncPasswordFilePath)}");
+                    args.Add("-vnc");
+                    args.Add($"127.0.0.1:{displayIndex},password-secret=vncsecret");
+                }
+                else
+                {
+                    args.Add("-vnc");
+                    args.Add($"127.0.0.1:{displayIndex}");
+                }
+
                 break;
 
             case VmDisplayTransport.QemuWindow:
@@ -1093,6 +1154,41 @@ public static class QemuCommandBuilder
                 $"Too many IDE/AHCI devices for q35: bus ide.{ahciBusIndex} exceeds the built-in AHCI range ide.0-ide.5; consolidate disks and CD-ROMs onto fewer IDE buses.");
         }
         return $",bus=ide.{ahciBusIndex++}";
+    }
+
+    private static (string Password, string FilePath)? TryCreateVncPasswordSecret(VirtualMachine vm)
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+        var chars = new char[20];
+        for (var i = 0; i < chars.Length; i++)
+        {
+            chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+        }
+
+        var password = new string(chars);
+        try
+        {
+            string filePath;
+            if (!string.IsNullOrWhiteSpace(vm.DirectoryPath) && Directory.Exists(vm.DirectoryPath))
+            {
+                var securityDir = Path.Combine(vm.DirectoryPath, "security");
+                Directory.CreateDirectory(securityDir);
+                filePath = Path.Combine(securityDir, "vnc-password.txt");
+            }
+            else
+            {
+                filePath = Path.Combine(Path.GetTempPath(), $"winqemu-vnc-{Guid.NewGuid():N}.pw");
+            }
+
+            File.WriteAllText(filePath, password);
+            return (password, filePath);
+        }
+        catch
+        {
+            // Secret preparation is best-effort: callers fall back to a
+            // passwordless loopback VNC display rather than failing the build.
+            return null;
+        }
     }
 
     private static void ValidateAdvancedArgsOrThrow(
