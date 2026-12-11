@@ -109,17 +109,31 @@
                       Background="Transparent"
                       PointerPressed="OnViewportPointerPressed"
                       PointerMoved="OnViewportPointerMoved"
-                      PointerReleased="OnViewportPointerReleased">
+                      PointerReleased="OnViewportPointerReleased"
+                      PointerCaptureLost="OnViewportPointerCaptureLost"
+                      PointerWheelChanged="OnViewportPointerWheelChanged">
                     <Image x:Name="FramebufferImage"
                            Stretch="Uniform"
                            HorizontalAlignment="Center"
                            VerticalAlignment="Center" />
-                    <TextBlock x:Name="OverlayStatusText"
-                               Text="Connecting to guest display..."
-                               Foreground="#C9D1D9"
-                               FontSize="14"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
+                    <StackPanel HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Spacing="10">
+                        <TextBlock x:Name="OverlayStatusText"
+                                   Text="Connecting to guest display..."
+                                   Foreground="#C9D1D9"
+                                   FontSize="14"
+                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   MaxWidth="560" />
+                        <Button x:Name="ReconnectButton"
+                                Content="Reconnect"
+                                Click="OnReconnectClick"
+                                Visibility="Collapsed"
+                                HorizontalAlignment="Center"
+                                AutomationProperties.Name="Reconnect to Guest Display" />
+                    </StackPanel>
                 </Grid>
             </ContentControl>
         </Border>

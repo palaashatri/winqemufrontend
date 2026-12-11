@@ -212,6 +212,7 @@ public sealed class VmSecurityConfig
     public string TpmDeviceModel { get; set; } = "tpm-crb";
     public bool EnableSecureBoot { get; set; }
     public bool IsolateFromHostNetwork { get; set; }
+    public bool EnableGdbStub { get; set; }
 }
 
 public sealed class VmStorageDevice

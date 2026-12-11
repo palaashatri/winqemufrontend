@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -57,6 +60,69 @@ public sealed class VmConfigurationStore
         PropertyNameCaseInsensitive = true
     };
 
+    /// <summary>VM directories skipped by the most recent <see cref="LoadAllFromLibraryAsync"/> call (issue #34).</summary>
+    public IReadOnlyList<string> LastLoadSkippedConfigurationPaths { get; private set; } = [];
+
+    /// <summary>Non-fatal warnings recorded by the most recent import (issue #8).</summary>
+    public IReadOnlyList<string> LastImportWarnings { get; private set; } = [];
+
+    /// <summary>
+    /// qemu-img executable to prefer for storage operations. Set by the app from
+    /// its selected QEMU runtime so a custom installation is honoured.
+    /// </summary>
+    public string? QemuImgPathOverride { get; set; }
+
+    /// <summary>
+    /// Validates only the dangerous sinks reachable from a library-loaded vm.json
+    /// (issue #9): the generated seed path (deleted at stop) and the UEFI vars
+    /// file (opened read-write by QEMU) must stay under the VM directory.
+    /// </summary>
+    public static IReadOnlyList<string> ValidateLoadedVmConfiguration(VirtualMachine vm, string vmDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(vm);
+        var errors = new List<string>();
+
+        string? ResolveUnderVmDir(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(vmDirectory))
+            {
+                return Path.GetFullPath(path);
+            }
+
+            return Path.IsPathRooted(path)
+                ? Path.GetFullPath(path)
+                : Path.GetFullPath(Path.Combine(vmDirectory, path));
+        }
+
+        var seedPath = vm.Integration?.UnattendedInstall?.GeneratedSeedMediaPath;
+        if (!string.IsNullOrWhiteSpace(seedPath))
+        {
+            var resolved = ResolveUnderVmDir(seedPath)!;
+            if (string.IsNullOrWhiteSpace(vmDirectory) || !IsUnderDirectory(vmDirectory, resolved))
+            {
+                errors.Add($"GeneratedSeedMediaPath '{seedPath}' resolves outside the VM directory '{vmDirectory}'.");
+            }
+        }
+
+        if (vm.Firmware?.FirmwareType == VmFirmwareType.Uefi &&
+            !string.IsNullOrWhiteSpace(vm.Firmware.VarsFilePath))
+        {
+            var varsPath = vm.Firmware.VarsFilePath;
+            var resolved = ResolveUnderVmDir(varsPath)!;
+            if (string.IsNullOrWhiteSpace(vmDirectory) || !IsUnderDirectory(vmDirectory, resolved))
+            {
+                errors.Add($"Firmware.VarsFilePath '{varsPath}' resolves outside the VM directory '{vmDirectory}'.");
+            }
+        }
+
+        return errors;
+    }
+
     public async Task SaveAsync(VirtualMachine vm, string vmDirectory, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(vm);
@@ -95,12 +161,12 @@ public sealed class VmConfigurationStore
         }
 
         var rawJson = await File.ReadAllTextAsync(configPath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-        var migratedJson = SchemaMigrator.MigrateJsonIfNeeded(rawJson);
+        var vmDir = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
+        var migratedJson = SchemaMigrator.MigrateJsonIfNeeded(rawJson, vmDir);
 
         var vm = JsonSerializer.Deserialize<VirtualMachine>(migratedJson, JsonOptions)
             ?? throw new InvalidDataException($"Failed to deserialize VM configuration at {configPath}.");
 
-        var vmDir = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
         vm.DirectoryPath = vmDir;
         RebaseRelativePaths(vm, vmDir);
         return vm;
@@ -110,6 +176,9 @@ public sealed class VmConfigurationStore
         string libraryDirectory,
         CancellationToken cancellationToken = default)
     {
+        var skipped = new List<string>();
+        LastLoadSkippedConfigurationPaths = skipped;
+
         if (string.IsNullOrWhiteSpace(libraryDirectory) || !Directory.Exists(libraryDirectory))
         {
             return [];
@@ -129,10 +198,45 @@ public sealed class VmConfigurationStore
                 var vm = await LoadAsync(dir, cancellationToken).ConfigureAwait(false);
                 results.Add(vm);
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch
             {
-                // Corrupt or unreadable VM directories are skipped from normal listing
-                // and reported separately by diagnostics.
+                // Quarantine the unreadable config instead of silently swallowing
+                // it, so the VM does not appear deleted (issue #34).
+                skipped.Add(dir);
+                try
+                {
+                    // Keep one backup per failed revision: the original stays in
+                    // place, so every refresh would otherwise copy it again.
+                    var currentBytes = await File.ReadAllBytesAsync(configPath, cancellationToken).ConfigureAwait(false);
+                    var currentHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(currentBytes));
+                    var alreadyPreserved = Directory
+                        .EnumerateFiles(dir, "vm.json.corrupt-*")
+                        .Any(existing =>
+                        {
+                            try
+                            {
+                                var existingHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(existing)));
+                                return string.Equals(existingHash, currentHash, StringComparison.Ordinal);
+                            }
+                            catch
+                            {
+                                return false;
+                            }
+                        });
+
+                    if (!alreadyPreserved)
+                    {
+                        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+                        File.Copy(configPath, Path.Combine(dir, $"vm.json.corrupt-{stamp}"), overwrite: false);
+                    }
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -174,13 +278,244 @@ public sealed class VmConfigurationStore
             newDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(normalizedTargetParent, $"{folderName}-{GetShortIdPrefix(vm.Identity.Id)}")));
         }
 
-        Directory.CreateDirectory(normalizedTargetParent);
-        MoveDirectorySafe(oldDir, newDir);
+        // Find linked-clone dependents before moving anything (issue #13):
+        // scan sibling VM directories under the same parent as the old directory.
+        var dependents = await FindDependentLinkedClonesAsync(vm, oldDir, newDir, cancellationToken).ConfigureAwait(false);
 
-        RetargetDirectoryPaths(vm, oldDir, newDir);
+        var rebasedDependents = new List<DependentRebaseRecord>();
+        var moved = false;
+        try
+        {
+            foreach (var dependent in dependents.Where(d => d.RequiresRebase))
+            {
+                if (!File.Exists(dependent.OverlayPath) || ResolveQemuImgExecutablePath() is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot move '{vm.Identity.Name}': linked clone '{dependent.Vm.Identity.Name}' depends on a disk being moved " +
+                        "but qemu-img is unavailable (or the overlay is missing), so its backing file cannot be rebased. Move aborted before any directory was relocated.");
+                }
+            }
 
-        await SaveAsync(vm, newDir, cancellationToken).ConfigureAwait(false);
-        return newDir;
+            Directory.CreateDirectory(normalizedTargetParent);
+            MoveDirectorySafe(oldDir, newDir);
+            moved = true;
+
+            RetargetDirectoryPaths(vm, oldDir, newDir);
+            await SaveAsync(vm, newDir, cancellationToken).ConfigureAwait(false);
+
+            foreach (var dependent in dependents)
+            {
+                if (!dependent.RequiresRebase)
+                {
+                    continue;
+                }
+
+                await RebaseOverlayAsync(dependent.OverlayPath, dependent.NewBasePath, cancellationToken).ConfigureAwait(false);
+                rebasedDependents.Add(dependent);
+                dependent.Disk.ParentBackingFilePath = dependent.NewBasePath;
+                await SaveAsync(dependent.Vm, dependent.Vm.DirectoryPath!, cancellationToken).ConfigureAwait(false);
+            }
+
+            return newDir;
+        }
+        catch
+        {
+            // Best-effort rollback: rebase already-rebased dependents back to
+            // their old base, then move the VM directory back. Rollback uses
+            // CancellationToken.None -- the caller's token may have just been
+            // cancelled, and reusing it would abort the repair halfway and
+            // leave a clone header pointing at the destination.
+            for (var i = rebasedDependents.Count - 1; i >= 0; i--)
+            {
+                var dependent = rebasedDependents[i];
+                try
+                {
+                    if (File.Exists(dependent.OverlayPath) && ResolveQemuImgExecutablePath() is not null)
+                    {
+                        await RebaseOverlayAsync(dependent.OverlayPath, dependent.OldBasePath, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    dependent.Disk.ParentBackingFilePath = dependent.OriginalParentBackingFilePath;
+                    await SaveAsync(dependent.Vm, dependent.Vm.DirectoryPath!, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            if (moved && Directory.Exists(newDir) && !Directory.Exists(oldDir))
+            {
+                try
+                {
+                    MoveDirectorySafe(newDir, oldDir);
+                    RetargetDirectoryPaths(vm, newDir, oldDir);
+                    try { await SaveAsync(vm, oldDir, cancellationToken).ConfigureAwait(false); } catch { }
+                }
+                catch
+                {
+                }
+            }
+
+            throw;
+        }
+    }
+
+    private sealed record DependentRebaseRecord(
+        VirtualMachine Vm,
+        VmStorageDevice Disk,
+        string OverlayPath,
+        string OldBasePath,
+        string NewBasePath,
+        string? OriginalParentBackingFilePath)
+    {
+        public bool RequiresRebase =>
+            !string.Equals(Path.GetFullPath(NewBasePath), Path.GetFullPath(OldBasePath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<List<DependentRebaseRecord>> FindDependentLinkedClonesAsync(
+        VirtualMachine vm,
+        string oldDir,
+        string newDir,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<DependentRebaseRecord>();
+
+        // Scan both the old and the new library root recursively: a linked
+        // clone may live under a different library directory than its base.
+        var scanRoots = new List<string>();
+        var oldParent = Path.GetDirectoryName(oldDir);
+        if (!string.IsNullOrWhiteSpace(oldParent) && Directory.Exists(oldParent))
+        {
+            scanRoots.Add(oldParent);
+        }
+
+        var newParent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(newDir));
+        if (!string.IsNullOrWhiteSpace(newParent) && Directory.Exists(newParent) &&
+            !scanRoots.Contains(newParent, StringComparer.OrdinalIgnoreCase))
+        {
+            scanRoots.Add(newParent);
+        }
+
+        if (scanRoots.Count == 0)
+        {
+            return results;
+        }
+
+        var targetDiskPaths = vm.Storage
+            .Where(d => !string.Equals(d.Media, "cdrom", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(d.Path))
+            .Select(d => Path.IsPathRooted(d.Path)
+                ? Path.GetFullPath(d.Path)
+                : Path.GetFullPath(Path.Combine(oldDir, d.Path)))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (targetDiskPaths.Count == 0)
+        {
+            return results;
+        }
+
+        string? qemuImgPath = null;
+        foreach (var siblingDir in EnumerateVmDirectories(scanRoots, maxDepth: 4))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var siblingFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(siblingDir));
+            if (string.Equals(siblingFull, oldDir, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!File.Exists(VmDirectoryLayout.GetConfigPath(siblingFull)))
+            {
+                continue;
+            }
+
+            VirtualMachine siblingVm;
+            try
+            {
+                siblingVm = await LoadAsync(siblingFull, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var disk in siblingVm.Storage)
+            {
+                string? matchedBase = null;
+
+                if (!string.IsNullOrWhiteSpace(disk.ParentBackingFilePath))
+                {
+                    var fieldPath = Path.IsPathRooted(disk.ParentBackingFilePath)
+                        ? Path.GetFullPath(disk.ParentBackingFilePath)
+                        : Path.GetFullPath(Path.Combine(siblingFull, disk.ParentBackingFilePath));
+                    if (targetDiskPaths.Contains(fieldPath))
+                    {
+                        matchedBase = fieldPath;
+                    }
+                }
+
+                var diskPath = Path.IsPathRooted(disk.Path)
+                    ? Path.GetFullPath(disk.Path)
+                    : Path.GetFullPath(Path.Combine(siblingFull, disk.Path ?? string.Empty));
+                qemuImgPath ??= ResolveQemuImgExecutablePath();
+                var inspectedBacking = (string?)null;
+                if (qemuImgPath is not null &&
+                    !string.Equals(disk.Media, "cdrom", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(disk.Path) &&
+                    File.Exists(diskPath))
+                {
+                    var inspection = await InspectQemuImgAsync(qemuImgPath, diskPath, cancellationToken).ConfigureAwait(false);
+                    if (inspection.Succeeded && !string.IsNullOrWhiteSpace(inspection.BackingFile))
+                    {
+                        inspectedBacking = Path.IsPathRooted(inspection.BackingFile)
+                            ? Path.GetFullPath(inspection.BackingFile)
+                            : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(diskPath)!, inspection.BackingFile));
+                    }
+                }
+
+                // The image header is authoritative: if the config field names one
+                // base but the overlay actually sits on another, a rebase would
+                // silently detach real contents from the recorded parent.
+                if (matchedBase is not null && inspectedBacking is not null &&
+                    !string.Equals(matchedBase, inspectedBacking, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot move the base VM: linked clone '{siblingVm.Identity.Name}' records backing file '{matchedBase}' " +
+                        $"but its disk '{diskPath}' actually uses '{inspectedBacking}'. Reconcile the configuration before moving.");
+                }
+
+                if (matchedBase is null && inspectedBacking is not null && targetDiskPaths.Contains(inspectedBacking))
+                {
+                    matchedBase = inspectedBacking;
+                }
+
+                if (matchedBase is null)
+                {
+                    continue;
+                }
+
+                var newBasePath = RetargetPathIfUnderDirectory(matchedBase, oldDir, newDir) ?? matchedBase;
+
+                results.Add(new DependentRebaseRecord(
+                    Vm: siblingVm,
+                    Disk: disk,
+                    OverlayPath: diskPath,
+                    OldBasePath: matchedBase,
+                    NewBasePath: newBasePath,
+                    OriginalParentBackingFilePath: disk.ParentBackingFilePath));
+            }
+        }
+
+        return results;
     }
 
     public async Task ExportPortablePackageAsync(
@@ -195,6 +530,61 @@ public sealed class VmConfigurationStore
         }
 
         var vmDir = Path.GetFullPath(vm.DirectoryPath);
+
+        // Refuse to export linked clones as linked overlays (issue #11): the
+        // exported overlay would keep an absolute host backing path and the
+        // clone would be stranded (or silently alias another VM's disk).
+        foreach (var disk in vm.Storage)
+        {
+            var isDiskMedia = !string.Equals(disk.Media, "cdrom", StringComparison.OrdinalIgnoreCase);
+            if (!isDiskMedia)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(disk.ParentBackingFilePath))
+            {
+                throw new InvalidDataException(
+                    $"Cannot export VM '{vm.Identity.Name}': disk '{disk.Name}' is a linked clone overlay backed by '{disk.ParentBackingFilePath}'. " +
+                    "Flatten the disk (full clone / convert) before exporting.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(disk.Path) &&
+                (string.Equals(disk.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
+                 disk.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase)))
+            {
+                var diskFull = Path.IsPathRooted(disk.Path) ? Path.GetFullPath(disk.Path) : Path.GetFullPath(Path.Combine(vmDir, disk.Path));
+                if (File.Exists(diskFull))
+                {
+                    var qemuImgPath = ResolveQemuImgExecutablePath();
+                    if (qemuImgPath is null)
+                    {
+                        // Fail closed: without inspection we cannot prove the
+                        // image is standalone, and exporting a hidden overlay
+                        // would ship a package that depends on a host file.
+                        throw new InvalidOperationException(
+                            $"Cannot export VM '{vm.Identity.Name}': qemu-img is unavailable, so disk '{disk.Name}' cannot be verified as standalone. " +
+                            "Configure a QEMU runtime (Settings) and retry.");
+                    }
+
+                    var inspection = await InspectQemuImgAsync(qemuImgPath, diskFull, cancellationToken).ConfigureAwait(false);
+                    if (!inspection.Succeeded)
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot export VM '{vm.Identity.Name}': inspecting disk '{disk.Name}' with qemu-img failed. Retry or check the image.");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(inspection.BackingFile) ||
+                        !string.IsNullOrWhiteSpace(inspection.DataFile))
+                    {
+                        throw new InvalidDataException(
+                            $"Cannot export VM '{vm.Identity.Name}': disk '{disk.Name}' has an embedded backing or data file " +
+                            $"('{inspection.BackingFile ?? inspection.DataFile}'). Flatten the disk (full clone / convert) before exporting.");
+                    }
+                }
+            }
+        }
+
         var portableCopy = JsonSerializer.Deserialize<VirtualMachine>(
             JsonSerializer.Serialize(vm, JsonOptions), JsonOptions)!;
 
@@ -249,7 +639,7 @@ public sealed class VmConfigurationStore
             await entryStream.WriteAsync(jsonBytes, cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (var file in Directory.EnumerateFiles(vmDir, "*", SearchOption.AllDirectories))
+        foreach (var file in EnumerateFilesWithoutLinks(vmDir))
         {
             var fileName = Path.GetFileName(file);
             if (seedFull is not null && string.Equals(Path.GetFullPath(file), seedFull, StringComparison.OrdinalIgnoreCase))
@@ -265,10 +655,159 @@ public sealed class VmConfigurationStore
             }
 
             var relPath = Path.GetRelativePath(vmDir, file).Replace('\\', '/');
+            var relSegments = relPath.Split('/');
+            if (string.Equals(relSegments[0], VmDirectoryLayout.LogsSubdir, StringComparison.OrdinalIgnoreCase) ||
+                (relSegments.Length >= 2 &&
+                 string.Equals(relSegments[0], VmDirectoryLayout.SecuritySubdir, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(relSegments[1], "tpm", StringComparison.OrdinalIgnoreCase)))
+            {
+                // Never re-export TPM state or logs (issue #29).
+                continue;
+            }
             var entry = zip.CreateEntry(relPath, CompressionLevel.Fastest);
             await using var destStream = entry.Open();
             await using var srcStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             await srcStream.CopyToAsync(destStream, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Reads the ZIP end-of-central-directory record and rejects archives that
+    /// declare more entries than <paramref name="maxEntries"/> before any
+    /// central-directory metadata is materialized. ZIP64 archives (entry count
+    /// 0xFFFF sentinel) fall through to the per-entry check.
+    /// </summary>
+    private static void PreValidateZipEntryCount(string archivePath, int maxEntries)
+    {
+        const uint eocdSignature = 0x06054b50;
+        const int eocdMinSize = 22;
+        const int maxCommentSize = 65535;
+
+        using var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var tailSize = (int)Math.Min(stream.Length, eocdMinSize + maxCommentSize);
+        if (tailSize < eocdMinSize)
+        {
+            return;
+        }
+
+        var tail = new byte[tailSize];
+        stream.Seek(-tailSize, SeekOrigin.End);
+        var read = 0;
+        while (read < tailSize)
+        {
+            var n = stream.Read(tail, read, tailSize - read);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            read += n;
+        }
+
+        for (var i = read - eocdMinSize; i >= 0; i--)
+        {
+            if (BitConverter.ToUInt32(tail, i) != eocdSignature)
+            {
+                continue;
+            }
+
+            var totalEntries = BitConverter.ToUInt16(tail, i + 10);
+            if (totalEntries == ushort.MaxValue)
+            {
+                return; // ZIP64 - leave the exact count to the streaming checks.
+            }
+
+            if (totalEntries > maxEntries)
+            {
+                throw new InvalidDataException(
+                    $"Portable VM package declares {totalEntries} entries, exceeding the maximum of {maxEntries}.");
+            }
+
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Yields directories that contain a vm.json, breadth-first, bounded by
+    /// <paramref name="maxDepth"/> and skipping reparse points.
+    /// </summary>
+    private static IEnumerable<string> EnumerateVmDirectories(IReadOnlyList<string> roots, int maxDepth)
+    {
+        var pending = new Queue<(string Directory, int Depth)>();
+        foreach (var root in roots)
+        {
+            pending.Enqueue((root, 0));
+        }
+
+        while (pending.Count > 0)
+        {
+            var (directory, depth) = pending.Dequeue();
+            if (File.Exists(VmDirectoryLayout.GetConfigPath(directory)))
+            {
+                yield return directory;
+            }
+
+            if (depth >= maxDepth)
+            {
+                continue;
+            }
+
+            IEnumerable<string> children;
+            try
+            {
+                children = Directory.EnumerateDirectories(directory);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var child in children)
+            {
+                try
+                {
+                    if (!File.GetAttributes(child).HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        pending.Enqueue((child, depth + 1));
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enumerates regular files below <paramref name="root"/> without
+    /// following junctions/symlinks and without including link entries: the
+    /// TPM/log export exclusion is name-based, so a link could otherwise
+    /// smuggle excluded content out under a different name.
+    /// </summary>
+    private static IEnumerable<string> EnumerateFilesWithoutLinks(string root)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(dir))
+            {
+                var attrs = File.GetAttributes(entry);
+                if (attrs.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    continue;
+                }
+
+                if (attrs.HasFlag(FileAttributes.Directory))
+                {
+                    pending.Push(entry);
+                }
+                else
+                {
+                    yield return entry;
+                }
+            }
         }
     }
 
@@ -286,19 +825,53 @@ public sealed class VmConfigurationStore
             throw new FileNotFoundException("Portable VM package (.qvm) not found.", qvmFilePath);
         }
 
+        var importWarnings = new List<string>();
+        LastImportWarnings = importWarnings;
+
         var tempExtractDir = Path.Combine(targetLibraryDirectory, $".import-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempExtractDir);
 
         try
         {
+            const long maxTotalExtractedBytes = 100L * 1024 * 1024 * 1024; // 100 GiB (issue #29)
+            const int maxEntries = 10000;
+            long totalExtractedBytes = 0;
+            var entryCount = 0;
+
             var fullDestRoot = Path.GetFullPath(tempExtractDir + Path.DirectorySeparatorChar);
+            // ZipArchive materializes the whole central directory before the
+            // first iteration, so the per-loop entry cap alone does not bound
+            // the allocation. Check the declared entry count from the
+            // end-of-central-directory record first.
+            PreValidateZipEntryCount(qvmFilePath, maxEntries);
             using (var zip = ZipFile.OpenRead(qvmFilePath))
             {
                 foreach (var entry in zip.Entries)
                 {
+                    entryCount++;
+                    if (entryCount > maxEntries)
+                    {
+                        throw new InvalidDataException($"Portable VM package exceeds the maximum of {maxEntries} entries.");
+                    }
+
                     if (string.IsNullOrEmpty(entry.Name))
                     {
                         continue;
+                    }
+
+                    // Strip any residual lock file (mirror the exporter, issue #29).
+                    // Win32 strips trailing dots/spaces at create time, so
+                    // "vm.lock.json. " would still land as vm.lock.json.
+                    var entryLeaf = Path.GetFileName(entry.FullName.Replace('/', '\\')).TrimEnd('.', ' ');
+                    if (string.Equals(entryLeaf, VmDirectoryLayout.LockFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!string.Equals(entryLeaf, Path.GetFileName(entry.FullName.Replace('/', '\\')), StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException(
+                            $"Archive entry '{entry.FullName}' has a trailing dot or space in its name, which Windows would silently rename on extraction.");
                     }
 
                     // Protect against Zip-Slip path traversal (§56)
@@ -311,12 +884,24 @@ public sealed class VmConfigurationStore
                     Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
                     await using var inStream = entry.Open();
                     await using var outStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                    await inStream.CopyToAsync(outStream, cancellationToken).ConfigureAwait(false);
+                    var buffer = new byte[81920];
+                    int read;
+                    while ((read = await inStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                    {
+                        totalExtractedBytes += read;
+                        if (totalExtractedBytes > maxTotalExtractedBytes)
+                        {
+                            throw new InvalidDataException("Portable VM package exceeds the maximum extracted size of 100 GiB.");
+                        }
+
+                        await outStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
 
             var vm = await LoadAsync(tempExtractDir, cancellationToken).ConfigureAwait(false);
             ValidateImportedVmConfiguration(vm, tempExtractDir, allowExternalHostPathsAndRawArgs);
+            await ValidateImageBackingChainsAsync(vm, tempExtractDir, importWarnings, cancellationToken).ConfigureAwait(false);
 
             vm.Identity.Id = Guid.NewGuid().ToString("D");
             vm.Metadata.CreatedAtUtc = DateTimeOffset.UtcNow;
@@ -341,6 +926,289 @@ public sealed class VmConfigurationStore
                 try { Directory.Delete(tempExtractDir, recursive: true); } catch { }
             }
             throw;
+        }
+    }
+
+    // Core has no reference to the Qemu project, so qemu-img inspection/rebase
+    // here mirrors QemuImgClient's process patterns (ArgumentList, redirected
+    // streams, exit-code checks) against a qemu-img located from the managed
+    // runtime / Program Files candidates (issue #8 decision: Core cannot
+    // reference WinQemu.Qemu; when no qemu-img is found, import is allowed
+    // with a recorded warning instead of a hard block).
+    private string? ResolveQemuImgExecutablePath()
+    {
+        if (!string.IsNullOrWhiteSpace(QemuImgPathOverride) && File.Exists(QemuImgPathOverride))
+        {
+            // The app's selected runtime is authoritative (a custom install
+            // may be the only qemu-img on the machine).
+            return QemuImgPathOverride;
+        }
+
+        var candidates = new List<string>
+        {
+            Path.Combine(AppSettings.GetDefaultManagedQemuDirectory(), "qemu-img.exe"),
+            Path.Combine(AppContext.BaseDirectory, "Runtime", "qemu", "qemu-img.exe"),
+            @"C:\Program Files\qemu\qemu-img.exe",
+            @"C:\Program Files (x86)\qemu\qemu-img.exe",
+            @"C:\msys64\ucrt64\bin\qemu-img.exe",
+            @"C:\msys64\mingw64\bin\qemu-img.exe"
+        };
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            candidates.Add(Path.Combine(userProfile, "scoop", "apps", "qemu", "current", "qemu-img.exe"));
+        }
+
+        // Deliberately no PATH search: a PATH-resolved qemu-img would be a
+        // same-user hijack vector (audit #31). Explicit absolute install
+        // locations only, matching QemuRuntimeLocator's candidate policy.
+
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private static async Task<string> RunQemuImgAsync(string qemuImgPath, IReadOnlyList<string> args, CancellationToken cancellationToken)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = qemuImgPath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start qemu-img process.");
+
+        // Deadline for the whole helper: a stalled qemu-img must not block the
+        // UI forever (callers currently pass no cancellation token).
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(10));
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var stdout = await stdoutTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var stderr = await stderrTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+            if (proc.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"qemu-img exited with code {proc.ExitCode}: {(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim()}");
+            }
+
+            return stdout;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("qemu-img operation timed out after 10 minutes.");
+        }
+        finally
+        {
+            // Cancelling the wait does not terminate the child; kill and reap it
+            // before callers start cleanup or reverse rebases.
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    using var killWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await proc.WaitForExitAsync(killWaitCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
+
+            try { await stdoutTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            try { await stderrTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+        }
+    }
+
+    private sealed record QemuImgInspection(bool Succeeded, string? BackingFile, string? DataFile, string? Format);
+
+    private static async Task<QemuImgInspection> InspectQemuImgAsync(
+        string qemuImgPath,
+        string imagePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var output = await RunQemuImgAsync(
+                qemuImgPath,
+                ["info", "--output=json", Path.GetFullPath(imagePath)],
+                cancellationToken).ConfigureAwait(false);
+            if (JsonNode.Parse(output) is not JsonObject obj)
+            {
+                return new QemuImgInspection(false, null, null, null);
+            }
+
+            string? ReadString(string name) =>
+                obj[name] is JsonValue node && node.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)
+                    ? text
+                    : null;
+
+            return new QemuImgInspection(
+                Succeeded: true,
+                BackingFile: ReadString("backing-filename"),
+                DataFile: ReadString("data-file"),
+                Format: ReadString("format"));
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return new QemuImgInspection(false, null, null, null);
+        }
+    }
+
+    private static async Task<string?> TryGetQemuImgImageFormatAsync(
+        string qemuImgPath,
+        string imagePath,
+        CancellationToken cancellationToken)
+    {
+        var inspection = await InspectQemuImgAsync(qemuImgPath, imagePath, cancellationToken).ConfigureAwait(false);
+        return inspection.Format;
+    }
+
+    private async Task RebaseOverlayAsync(
+        string overlayPath,
+        string newBackingPath,
+        CancellationToken cancellationToken)
+    {
+        var qemuImgPath = ResolveQemuImgExecutablePath()
+            ?? throw new InvalidOperationException("qemu-img executable not found; cannot rebase linked-clone overlay.");
+
+        // Preserve the real backing format: a raw base recorded as qcow2 in the
+        // overlay header becomes unopenable.
+        var backingFormat = await TryGetQemuImgImageFormatAsync(qemuImgPath, newBackingPath, cancellationToken)
+            .ConfigureAwait(false) ?? "qcow2";
+        await RunQemuImgAsync(
+            qemuImgPath,
+            ["rebase", "-u", "-b", Path.GetFullPath(newBackingPath), "-F", backingFormat, Path.GetFullPath(overlayPath)],
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ValidateImageBackingChainsAsync(
+        VirtualMachine vm,
+        string extractDir,
+        List<string> warnings,
+        CancellationToken cancellationToken)
+    {
+        var extractFull = Path.GetFullPath(extractDir);
+        var qemuImgPath = ResolveQemuImgExecutablePath();
+
+        foreach (var disk in vm.Storage)
+        {
+            if (string.Equals(disk.Media, "cdrom", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(disk.Path))
+            {
+                continue;
+            }
+
+            var diskFull = Path.IsPathRooted(disk.Path)
+                ? Path.GetFullPath(disk.Path)
+                : Path.GetFullPath(Path.Combine(extractFull, disk.Path));
+            if (!File.Exists(diskFull))
+            {
+                continue;
+            }
+
+            // Trust content, not the declared format or extension: a qcow2
+            // image renamed to disk.img with Format="" is opened as qcow2 by
+            // the builder (empty format defaults to qcow2).
+            if (!HasQcow2Magic(diskFull))
+            {
+                continue;
+            }
+
+            if (qemuImgPath is null)
+            {
+                // Fail closed: an uninspectable qcow2 could hide a backing
+                // reference to any host file.
+                throw new InvalidDataException(
+                    $"Imported package contains the qcow2 image '{diskFull}' but qemu-img is not available to verify its backing chain. " +
+                    "Install QEMU (Settings > Install QEMU) and retry the import.");
+            }
+
+            // Walk the whole chain, not just the first level.
+            var current = diskFull;
+            for (var depth = 0; depth < 16; depth++)
+            {
+                var inspection = await InspectQemuImgAsync(qemuImgPath, current, cancellationToken).ConfigureAwait(false);
+                if (!inspection.Succeeded)
+                {
+                    // A failed inspection is not "standalone": fail closed.
+                    throw new InvalidDataException(
+                        $"Imported qcow2 image '{current}' could not be inspected with qemu-img; refusing to import an unverified image.");
+                }
+
+                // An external data file is opened by QEMU during normal use but
+                // not by qemu-img info -- treat it like an external backing file.
+                if (!string.IsNullOrWhiteSpace(inspection.DataFile))
+                {
+                    var resolvedDataFile = Path.IsPathRooted(inspection.DataFile)
+                        ? Path.GetFullPath(inspection.DataFile)
+                        : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(current)!, inspection.DataFile));
+                    if (!IsUnderDirectory(extractFull, resolvedDataFile))
+                    {
+                        throw new InvalidDataException(
+                            $"Imported qcow2 disk '{diskFull}' has an external data file outside the package: '{resolvedDataFile}'. " +
+                            "Refusing to import an image that references a host file.");
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(inspection.BackingFile))
+                {
+                    break;
+                }
+
+                var resolved = Path.IsPathRooted(inspection.BackingFile)
+                    ? Path.GetFullPath(inspection.BackingFile)
+                    : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(current)!, inspection.BackingFile));
+                if (!IsUnderDirectory(extractFull, resolved))
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' has an embedded backing file outside the package: '{resolved}'. " +
+                        "Refusing to import a linked overlay that references a host file.");
+                }
+
+                if (!File.Exists(resolved))
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' references backing file '{resolved}' that is missing from the package.");
+                }
+
+                current = resolved;
+            }
+        }
+    }
+
+    private static bool HasQcow2Magic(string filePath)
+    {
+        try
+        {
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> magic = stackalloc byte[4];
+            if (stream.Read(magic) != 4)
+            {
+                return false;
+            }
+
+            return magic[0] == (byte)'Q' && magic[1] == (byte)'F' &&
+                   magic[2] == (byte)'I' && magic[3] == 0xfb;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -596,6 +1464,33 @@ public sealed class VmConfigurationStore
             }
         }
 
+        // Resolve every other stored path type against the VM directory too;
+        // otherwise relative values silently resolve against the process CWD
+        // later (e.g. seed media, kernel/initrd, custom firmware files).
+        string? ResolveRelative(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return path;
+            }
+
+            return Path.IsPathRooted(path) ? path : Path.GetFullPath(Path.Combine(vmDir, path));
+        }
+
+        foreach (var disk in vm.Storage)
+        {
+            disk.ParentBackingFilePath = ResolveRelative(disk.ParentBackingFilePath);
+        }
+
+        vm.Boot.DirectKernelPath = ResolveRelative(vm.Boot.DirectKernelPath);
+        vm.Boot.InitrdPath = ResolveRelative(vm.Boot.InitrdPath);
+        vm.Firmware.CustomCodePath = ResolveRelative(vm.Firmware.CustomCodePath);
+        vm.Firmware.CustomVarsTemplatePath = ResolveRelative(vm.Firmware.CustomVarsTemplatePath);
+        if (vm.Integration?.UnattendedInstall is { } unattended)
+        {
+            unattended.GeneratedSeedMediaPath = ResolveRelative(unattended.GeneratedSeedMediaPath);
+        }
+
         if (!string.IsNullOrWhiteSpace(vm.Firmware.VarsFilePath) && !Path.IsPathRooted(vm.Firmware.VarsFilePath))
         {
             var resolvedVars = Path.GetFullPath(Path.Combine(vmDir, vm.Firmware.VarsFilePath));
@@ -618,14 +1513,17 @@ public sealed class VmConfigurationStore
 
 public static class SchemaMigrator
 {
-    public static string MigrateJsonIfNeeded(string rawJson)
+    public static string MigrateJsonIfNeeded(string rawJson) =>
+        MigrateJsonIfNeeded(rawJson, sourceDirectory: null);
+
+    public static string MigrateJsonIfNeeded(string rawJson, string? sourceDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rawJson);
 
         var node = JsonNode.Parse(rawJson) as JsonObject
             ?? throw new InvalidDataException("VM configuration root must be a JSON object.");
 
-        var version = node["schemaVersion"]?.GetValue<int>() ?? 0;
+        var version = TryGetInt32(node["schemaVersion"]) ?? 0;
         if (version >= VirtualMachine.CurrentSchemaVersion)
         {
             return rawJson;
@@ -637,8 +1535,8 @@ public static class SchemaMigrator
             // v0 legacy flat fields support: name, ramMb, cpus, arch
             if (node["identity"] is null)
             {
-                var legacyName = node["name"]?.GetValue<string>() ?? "Migrated VM";
-                var legacyId = node["id"]?.GetValue<string>() ?? Guid.NewGuid().ToString("D");
+                var legacyName = TryGetString(node["name"]) ?? "Migrated VM";
+                var legacyId = TryGetString(node["id"]) ?? DeriveStableId(sourceDirectory, rawJson);
                 node["identity"] = new JsonObject
                 {
                     ["id"] = legacyId,
@@ -647,18 +1545,17 @@ public static class SchemaMigrator
                 };
             }
 
-            if (node["memory"] is null && node["ramMb"] is JsonNode ramNode)
+            if (node["memory"] is null && TryGetInt32(node["ramMb"]) is int ramMb)
             {
                 node["memory"] = new JsonObject
                 {
-                    ["memoryMiB"] = ramNode.GetValue<int>(),
+                    ["memoryMiB"] = ramMb,
                     ["enableBallooning"] = true
                 };
             }
 
-            if (node["cpu"] is null && node["cpus"] is JsonNode cpuNode)
+            if (node["cpu"] is null && TryGetInt32(node["cpus"]) is int cpus)
             {
-                var cpus = cpuNode.GetValue<int>();
                 node["cpu"] = new JsonObject
                 {
                     ["vcpuCount"] = cpus,
@@ -691,5 +1588,55 @@ public static class SchemaMigrator
         }
 
         return node.ToJsonString(VmConfigurationStore.JsonOptions);
+    }
+
+    private static int? TryGetInt32(JsonNode? node)
+    {
+        if (node is not JsonValue value)
+        {
+            return null;
+        }
+
+        if (value.TryGetValue<int>(out var intValue))
+        {
+            return intValue;
+        }
+
+        if (value.TryGetValue<long>(out var longValue))
+        {
+            // Reject out-of-range legacy numbers instead of silently wrapping
+            // (e.g. 4294967297 would otherwise become 1 vCPU).
+            return longValue is >= int.MinValue and <= int.MaxValue ? (int)longValue : null;
+        }
+
+        if (value.TryGetValue<string>(out var stringValue) &&
+            int.TryParse(stringValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        {
+            return parsed;
+        }
+
+        return null;
+    }
+
+    private static string? TryGetString(JsonNode? node)
+    {
+        if (node is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text))
+        {
+            return text;
+        }
+
+        return null;
+    }
+
+    private static string DeriveStableId(string? sourceDirectory, string rawJson)
+    {
+        // Stable identity for v0 configs without an id: derive from the VM
+        // directory full path so repeated loads keep the same Guid (issue
+        // #34). Without a directory the raw JSON is the deterministic seed.
+        var seed = !string.IsNullOrWhiteSpace(sourceDirectory)
+            ? Path.GetFullPath(sourceDirectory)
+            : rawJson.Trim();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        return new Guid(hash.AsSpan(0, 16)).ToString("D");
     }
 }

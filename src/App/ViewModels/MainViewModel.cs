@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -64,6 +65,7 @@ public sealed class VmCardItem : INotifyPropertyChanged
     private string? _screenshotPath;
     private BitmapImage? _cachedThumbnail;
     private bool _hostSupportsWhpx = true;
+    private QemuTargetCapabilities? _capabilitiesForArch;
 
     public VmCardItem(VirtualMachine vm, bool hostSupportsWhpx = true)
     {
@@ -100,10 +102,76 @@ public sealed class VmCardItem : INotifyPropertyChanged
         }
     }
 
-    public bool UsesWhpxByDefault =>
-        HostSupportsWhpx &&
-        Vm.Architecture == VmArchitecture.X86_64 &&
-        Vm.Accelerator != VmAcceleratorMode.Tcg;
+    public QemuTargetCapabilities? CapabilitiesForArch
+    {
+        get => _capabilitiesForArch;
+        set
+        {
+            if (!ReferenceEquals(_capabilitiesForArch, value))
+            {
+                _capabilitiesForArch = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(UsesWhpxByDefault));
+                OnPropertyChanged(nameof(IsWhpxEffective));
+                OnPropertyChanged(nameof(AcceleratorBadgeText));
+                OnPropertyChanged(nameof(WhpxBadgeVisibility));
+                OnPropertyChanged(nameof(TcgBadgeVisibility));
+            }
+        }
+    }
+
+    public bool UsesWhpxByDefault
+    {
+        get
+        {
+            if (CapabilitiesForArch is not null)
+            {
+                var predicted = PredictUsesWhpx(CapabilitiesForArch, HostSupportsWhpx);
+                if (predicted is not null)
+                {
+                    return predicted.Value;
+                }
+            }
+
+            return HostSupportsWhpx &&
+                Vm.Architecture == VmArchitecture.X86_64 &&
+                Vm.Accelerator != VmAcceleratorMode.Tcg;
+        }
+    }
+
+    private bool? PredictUsesWhpx(QemuTargetCapabilities caps, bool whpxWorking)
+    {
+        try
+        {
+            var method = typeof(QemuCommandBuilder).GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(m => string.Equals(m.Name, "PredictAccelerator", StringComparison.Ordinal) &&
+                                     m.GetParameters().Length == 3);
+            if (method is not null)
+            {
+                var result = method.Invoke(null, [Vm, caps, whpxWorking]) as string;
+                if (result is not null)
+                {
+                    return string.Equals(result, "whpx", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (!Vm.Architecture.SupportsWhpxOnX64Host())
+        {
+            return false;
+        }
+
+        if (Vm.Accelerator == VmAcceleratorMode.Tcg)
+        {
+            return false;
+        }
+
+        return whpxWorking && caps.SupportsAccelerator("whpx");
+    }
 
     public bool IsWhpxEffective => IsRunningOrPaused
         ? string.Equals(ActiveAccelerator, "whpx", StringComparison.OrdinalIgnoreCase)
@@ -300,6 +368,25 @@ public sealed class MainViewModel : IAsyncDisposable
     public VmCardItem? SelectedVm { get; set; }
     public string SearchQuery { get; set; } = string.Empty;
 
+    private string _statusText = string.Empty;
+    public string StatusText
+    {
+        get => _statusText;
+        private set
+        {
+            if (!string.Equals(_statusText, value, StringComparison.Ordinal))
+            {
+                _statusText = value ?? string.Empty;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StatusText)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(GlobalStatusText)));
+            }
+        }
+    }
+
+    public string GlobalStatusText => StatusText;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public QemuProcessManager ProcessManager => _processManager;
     public SnapshotManager SnapshotManager => _snapshotManager;
     public CloneManager CloneManager => _cloneManager;
@@ -350,7 +437,14 @@ public sealed class MainViewModel : IAsyncDisposable
         foreach (var card in AllVms)
         {
             card.HostSupportsWhpx = hostWhpx;
+            card.CapabilitiesForArch = _capabilitiesByArch.GetValueOrDefault(card.Vm.Architecture);
         }
+    }
+
+    private void SyncCardAcceleratorInfo(VmCardItem card)
+    {
+        card.HostSupportsWhpx = EffectiveHostWhpxEnabled;
+        card.CapabilitiesForArch = _capabilitiesByArch.GetValueOrDefault(card.Vm.Architecture);
     }
 
     public async Task<QemuRuntimeInfo> InstallManagedQemuRuntimeAsync(
@@ -376,11 +470,28 @@ public sealed class MainViewModel : IAsyncDisposable
         var previousSelectedId = SelectedVm?.Id;
         var loaded = await _vmStore.LoadAllFromLibraryAsync(Settings.VmStorageDirectory, cancellationToken);
 
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(Settings.VmStorageDirectory) && Directory.Exists(Settings.VmStorageDirectory))
+            {
+                var vmJsonCount = Directory.EnumerateDirectories(Settings.VmStorageDirectory)
+                    .Count(dir => File.Exists(Path.Combine(dir, "vm.json")));
+                var skippedCount = vmJsonCount - loaded.Count;
+                StatusText = skippedCount > 0
+                    ? $"{skippedCount} VM configuration(s) in the library could not be read and were skipped. Check the vm.json files in '{Settings.VmStorageDirectory}'."
+                    : string.Empty;
+            }
+        }
+        catch
+        {
+        }
+
         AllVms.Clear();
         var hostWhpx = EffectiveHostWhpxEnabled;
         foreach (var vm in loaded)
         {
             var card = new VmCardItem(vm, hostWhpx);
+            card.CapabilitiesForArch = _capabilitiesByArch.GetValueOrDefault(vm.Architecture);
             var activeSession = _processManager.GetSession(vm.Identity.Id);
             if (activeSession is null && !string.IsNullOrWhiteSpace(vm.DirectoryPath))
             {
@@ -448,7 +559,10 @@ public sealed class MainViewModel : IAsyncDisposable
             vmDir = Path.Combine(Settings.VmStorageDirectory, $"{folderName}-{Guid.NewGuid().ToString("N")[..6]}");
         }
 
+        var vmDirExistedBefore = Directory.Exists(vmDir);
         VmDirectoryLayout.EnsureStructure(vmDir);
+        try
+        {
         var vm = GuestPresetCatalog.CreateVmFromPreset(preset, vmName, vmDir, isoPath, memoryMiB, vcpus, diskGiB);
 
         // Create system qcow2 disk using qemu-img if available, or create bootable fallback disk
@@ -519,10 +633,24 @@ public sealed class MainViewModel : IAsyncDisposable
 
         await _vmStore.SaveAsync(vm, vmDir, cancellationToken);
         var card = new VmCardItem(vm, EffectiveHostWhpxEnabled);
+        SyncCardAcceleratorInfo(card);
         AllVms.Insert(0, card);
         ApplyFilter();
         SelectedVm = card;
         return card;
+        }
+        catch
+        {
+            // A failed creation (e.g. Secure Boot firmware unavailable) must
+            // not leave an unlisted VM folder -- possibly containing the
+            // password-bearing seed ISO -- behind.
+            if (!vmDirExistedBefore)
+            {
+                try { Directory.Delete(vmDir, recursive: true); } catch { }
+            }
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -530,7 +658,8 @@ public sealed class MainViewModel : IAsyncDisposable
     /// spanning all supported architectures (x86_64, i386, aarch64, riscv64, ppc64).
     /// </summary>
     public async Task<IReadOnlyList<VmCardItem>> ProvisionMultiArchShowcaseVmsAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? allowRebuildForStartingVmId = null)
     {
         var specs = new (string Name, string PresetId, VmArchitecture Arch, string BannerTitle, string Subtitle, string KernelInfo, string Prompt, byte ColorAttr, bool UseUefi)[]
         {
@@ -639,13 +768,29 @@ public sealed class MainViewModel : IAsyncDisposable
         var hostWhpxEnabled = EffectiveHostWhpxEnabled;
         foreach (var item in specs)
         {
+            var showcaseDisplayName = $"Synthetic demo - {item.Name}";
+            // A legacy (unprefixed) name only identifies a demo when it also
+            // carries the showcase tag -- a real user VM with the same name must
+            // never be renamed into a synthetic demo.
             var existing = AllVms.FirstOrDefault(v =>
-                string.Equals(v.Name, item.Name, StringComparison.OrdinalIgnoreCase));
+                string.Equals(v.Name, showcaseDisplayName, StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(v.Name, item.Name, StringComparison.OrdinalIgnoreCase) &&
+                 v.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase)));
             var hypervisorDescription = GetShowcaseHypervisorDescription(item.Arch);
 
             if (existing is not null)
             {
                 existing.HostSupportsWhpx = hostWhpxEnabled;
+                SyncCardAcceleratorInfo(existing);
+                if (!string.Equals(existing.Name, showcaseDisplayName, StringComparison.OrdinalIgnoreCase))
+                {
+                    existing.Vm.Identity.Name = showcaseDisplayName;
+                    existing.RefreshStaticSummaries();
+                    if (!string.IsNullOrWhiteSpace(existing.Vm.DirectoryPath))
+                    {
+                        await _vmStore.SaveAsync(existing.Vm, existing.Vm.DirectoryPath, cancellationToken);
+                    }
+                }
                 if (!existing.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase))
                 {
                     existing.Vm.Identity.Tags.Add("showcase-boot-test");
@@ -655,7 +800,11 @@ public sealed class MainViewModel : IAsyncDisposable
                     }
                 }
 
-                if (!existing.IsRunningOrPaused &&
+                // The card owned by the current start is allowed through even
+                // though it was just marked Starting: its boot media must be
+                // rebuilt before its QEMU process exists.
+                if ((!existing.IsRunningOrPaused ||
+                     string.Equals(existing.Id, allowRebuildForStartingVmId, StringComparison.OrdinalIgnoreCase)) &&
                     !string.IsNullOrWhiteSpace(existing.Vm.DirectoryPath))
                 {
                     var existingIsoPath = Path.Combine(existing.Vm.DirectoryPath, VmDirectoryLayout.DisksSubdir, "boot-media.iso");
@@ -746,7 +895,7 @@ public sealed class MainViewModel : IAsyncDisposable
 
             var vm = GuestPresetCatalog.CreateVmFromPreset(
                 preset,
-                item.Name,
+                showcaseDisplayName,
                 vmDir,
                 isoPath,
                 customMemoryMiB: 512,
@@ -819,6 +968,7 @@ public sealed class MainViewModel : IAsyncDisposable
             await _vmStore.SaveAsync(vm, vmDir, cancellationToken);
 
             var card = new VmCardItem(vm, hostWhpxEnabled);
+            SyncCardAcceleratorInfo(card);
             AllVms.Add(card);
             createdCards.Add(card);
         }
@@ -886,41 +1036,65 @@ public sealed class MainViewModel : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(card);
-        if (!RuntimeInfo.IsAvailable)
+        card.State = VmState.Starting;
+        try
         {
-            await RefreshRuntimeAndAccelerationAsync(cancellationToken);
             if (!RuntimeInfo.IsAvailable)
             {
-                throw new InvalidOperationException("QEMU runtime is not installed or configured.");
-            }
-        }
-
-        // Prevent starting a parent VM whose disk is actively used as a backing file by linked clones (§45)
-        CloneManager.EnsureNoDependentLinkedClones(
-            card.Vm,
-            AllVms.Select(c => c.Vm).ToList(),
-            "start");
-
-        if (card.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase) &&
-            !string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
-        {
-            var showcaseIsoPath = Path.Combine(card.Vm.DirectoryPath, VmDirectoryLayout.DisksSubdir, "boot-media.iso");
-            if (File.Exists(showcaseIsoPath))
-            {
-                var isoBytes = await File.ReadAllBytesAsync(showcaseIsoPath, cancellationToken);
-                if (isoBytes.AsSpan().IndexOf("INTERACTIVE CONSOLE READY"u8) < 0)
+                await RefreshRuntimeAndAccelerationAsync(cancellationToken);
+                if (!RuntimeInfo.IsAvailable)
                 {
-                    var previousSelected = SelectedVm;
-                    await ProvisionMultiArchShowcaseVmsAsync(cancellationToken);
-                    if (previousSelected is not null && AllVms.Contains(previousSelected))
+                    throw new InvalidOperationException("QEMU runtime is not installed or configured.");
+                }
+            }
+
+            // Prevent starting a parent VM whose disk is actively used as a backing file by linked clones (§45)
+            CloneManager.EnsureNoDependentLinkedClones(
+                card.Vm,
+                AllVms.Select(c => c.Vm).ToList(),
+                "start");
+
+            // Refuse to start a config whose stored paths point at host files
+            // outside the VM directory (crafted/imported vm.json).
+            if (!string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
+            {
+                var loadErrors = VmConfigurationStore.ValidateLoadedVmConfiguration(card.Vm, card.Vm.DirectoryPath);
+                if (loadErrors.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        "This VM's configuration points outside its own directory and was not started: " +
+                        string.Join(" ", loadErrors));
+                }
+            }
+
+            if (card.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
+            {
+                var showcaseIsoPath = Path.Combine(card.Vm.DirectoryPath, VmDirectoryLayout.DisksSubdir, "boot-media.iso");
+                if (File.Exists(showcaseIsoPath))
+                {
+                    var isoBytes = await File.ReadAllBytesAsync(showcaseIsoPath, cancellationToken);
+                    if (isoBytes.AsSpan().IndexOf("INTERACTIVE CONSOLE READY"u8) < 0)
                     {
-                        SelectedVm = previousSelected;
+                        var previousSelected = SelectedVm;
+                        await ProvisionMultiArchShowcaseVmsAsync(cancellationToken, allowRebuildForStartingVmId: card.Id);
+                        if (previousSelected is not null && AllVms.Contains(previousSelected))
+                        {
+                            SelectedVm = previousSelected;
+                        }
                     }
                 }
             }
         }
+        catch
+        {
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Stopped;
+            }
 
-        card.State = VmState.Starting;
+            throw;
+        }
         var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(card.Vm);
         SwtpmManager? swtpm = null;
 
@@ -953,27 +1127,66 @@ public sealed class MainViewModel : IAsyncDisposable
             };
         }
 
-        var spec = BuildLaunchSpecForVm(card.Vm, endpoints);
-        card.ActiveAccelerator = spec.ActiveAccelerator;
-
+        QemuLaunchSpec spec;
         try
         {
-            var session = await _processManager.StartVmAsync(
+            spec = BuildLaunchSpecForVm(card.Vm, endpoints);
+        }
+        catch (InvalidOperationException ex) when (
+            card.Vm.Accelerator == VmAcceleratorMode.Whpx &&
+            ex.Message.Contains("WHPX requested but unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            // Explicit WHPX request that cannot be honoured: fail loudly rather
+            // than silently downgrading to TCG (issue #24 / Rule 1).
+            if (swtpm is not null)
+            {
+                try { await swtpm.DisposeAsync(); } catch { }
+            }
+
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Stopped;
+            }
+
+            StatusText = $"WHPX was explicitly requested but is unavailable: {ex.Message}";
+            throw;
+        }
+        catch
+        {
+            // Any other build failure (e.g. Secure Boot firmware missing) must
+            // not leak the already-started TPM emulator or leave the card in
+            // Starting forever.
+            if (swtpm is not null)
+            {
+                try { await swtpm.DisposeAsync(); } catch { }
+            }
+
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Stopped;
+            }
+
+            throw;
+        }
+
+        card.ActiveAccelerator = spec.ActiveAccelerator;
+
+        ManagedVmSession session;
+        var whpxFallbackUsed = false;
+        var whpxFailureMessage = string.Empty;
+        try
+        {
+            session = await _processManager.StartVmAsync(
                 card.Vm,
                 spec,
                 companionResource: swtpm,
                 cancellationToken: cancellationToken);
-            SubscribeSessionStateChanges(card, session);
-            card.State = session.StateMachine.State;
-            card.Vm.Metadata.LastStartedAtUtc = DateTimeOffset.UtcNow;
-            if (!string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
-            {
-                await _vmStore.SaveAsync(card.Vm, card.Vm.DirectoryPath, cancellationToken);
-            }
-            return session;
+            swtpm = null;
         }
-        catch when (spec.ActiveAccelerator == "whpx")
+        catch (Exception ex) when (spec.ActiveAccelerator == "whpx" && IsWhpxInitFailure(ex))
         {
+            whpxFallbackUsed = true;
+            whpxFailureMessage = ex.Message;
             // Ensure the first swtpm instance has exited and released its TPM state directory before starting fallback.
             if (swtpm is not null)
             {
@@ -981,7 +1194,9 @@ public sealed class MainViewModel : IAsyncDisposable
                 swtpm = null;
             }
 
-            // Automatic resilient fallback to TCG if WHPX partition setup fails on a specific guest config,
+            StatusText = $"WHPX failed: {ex.Message}. Retrying on TCG...";
+
+            // Automatic resilient fallback to TCG only for WHPX-init failures,
             // without mutating the user's saved card.Vm.Accelerator preference.
             SwtpmManager? fallbackSwtpm = null;
             try
@@ -1013,19 +1228,12 @@ public sealed class MainViewModel : IAsyncDisposable
                 var fallbackSpec = BuildLaunchSpecForVm(card.Vm, fallbackEndpoints, VmAcceleratorMode.Tcg);
                 card.ActiveAccelerator = fallbackSpec.ActiveAccelerator;
 
-                var session = await _processManager.StartVmAsync(
+                session = await _processManager.StartVmAsync(
                     card.Vm,
                     fallbackSpec,
                     companionResource: fallbackSwtpm,
                     cancellationToken: cancellationToken);
-                SubscribeSessionStateChanges(card, session);
-                card.State = session.StateMachine.State;
-                card.Vm.Metadata.LastStartedAtUtc = DateTimeOffset.UtcNow;
-                if (!string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
-                {
-                    await _vmStore.SaveAsync(card.Vm, card.Vm.DirectoryPath, cancellationToken);
-                }
-                return session;
+                fallbackSwtpm = null;
             }
             catch
             {
@@ -1033,7 +1241,10 @@ public sealed class MainViewModel : IAsyncDisposable
                 {
                     try { await fallbackSwtpm.DisposeAsync(); } catch { }
                 }
-                card.State = VmState.Crashed;
+                if (card.State == VmState.Starting)
+                {
+                    card.State = VmState.Crashed;
+                }
                 throw;
             }
         }
@@ -1043,9 +1254,55 @@ public sealed class MainViewModel : IAsyncDisposable
             {
                 try { await swtpm.DisposeAsync(); } catch { }
             }
-            card.State = VmState.Crashed;
+            if (card.State == VmState.Starting)
+            {
+                card.State = VmState.Crashed;
+            }
             throw;
         }
+
+        SubscribeSessionStateChanges(card, session);
+        card.State = session.StateMachine.State;
+
+        if (whpxFallbackUsed)
+        {
+            StatusText = $"WHPX failed: {whpxFailureMessage}. Running on TCG fallback.";
+        }
+        else if (!string.Equals(spec.ActiveAccelerator, "whpx", StringComparison.OrdinalIgnoreCase) &&
+                 (card.Vm.Accelerator == VmAcceleratorMode.Whpx || card.UsesWhpxByDefault))
+        {
+            StatusText = "WHPX was requested or preferred but is unavailable for this VM; running on TCG.";
+        }
+
+        try
+        {
+            card.Vm.Metadata.LastStartedAtUtc = DateTimeOffset.UtcNow;
+            if (!string.IsNullOrWhiteSpace(card.Vm.DirectoryPath))
+            {
+                await _vmStore.SaveAsync(card.Vm, card.Vm.DirectoryPath, cancellationToken);
+            }
+        }
+        catch (Exception saveEx)
+        {
+            try { session.AppendLog("WARNING", $"Could not save LastStartedAtUtc: {saveEx.Message}"); } catch { }
+        }
+
+        return session;
+    }
+
+    private static bool IsWhpxInitFailure(Exception ex)
+    {
+        var messages = new List<string>();
+        for (Exception? current = ex; current is not null; current = current.InnerException)
+        {
+            messages.Add(current.Message);
+        }
+
+        var joined = string.Join(" ", messages);
+        return joined.Contains("whpx", StringComparison.OrdinalIgnoreCase) ||
+               joined.Contains("HypervisorPlatform", StringComparison.OrdinalIgnoreCase) ||
+               joined.Contains("WinHvPlatform", StringComparison.OrdinalIgnoreCase) ||
+               joined.Contains("partition", StringComparison.OrdinalIgnoreCase);
     }
 
     private void SubscribeSessionStateChanges(VmCardItem card, ManagedVmSession session)
@@ -1109,9 +1366,27 @@ public sealed class MainViewModel : IAsyncDisposable
 
         try
         {
-            if (File.Exists(seedPath))
+            if (string.IsNullOrWhiteSpace(vm.DirectoryPath))
             {
-                File.Delete(seedPath);
+                StatusText = "Skipped seed media cleanup because the VM directory is unknown.";
+                return;
+            }
+
+            var fullVmDirectory = Path.GetFullPath(vm.DirectoryPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var fullSeedPath = Path.GetFullPath(seedPath);
+            var seedFileName = Path.GetFileName(fullSeedPath);
+            var isExpectedSeedFile = string.Equals(seedFileName, "express-seed.iso", StringComparison.OrdinalIgnoreCase);
+            var isUnderVmDirectory = fullSeedPath.StartsWith(fullVmDirectory, StringComparison.OrdinalIgnoreCase);
+            if (!isUnderVmDirectory || !isExpectedSeedFile)
+            {
+                StatusText = $"Skipped deleting seed media '{seedFileName}' because it is outside the VM directory or does not have the expected seed file name.";
+                return;
+            }
+
+            if (File.Exists(fullSeedPath))
+            {
+                File.Delete(fullSeedPath);
             }
 
             vm.Integration.UnattendedInstall.GeneratedSeedMediaPath = null;
@@ -1148,11 +1423,36 @@ public sealed class MainViewModel : IAsyncDisposable
     public ReadinessScoreReport BuildReadinessScoreReport() =>
         ReadinessScoreCalculator.Evaluate(
             hasQemuRuntime: RuntimeInfo.IsAvailable && RuntimeInfo.TargetBinaries.Count > 0,
-            hasWhpxDetection: WhpxReport is not null,
-            hasEmbeddedVncDisplay: RuntimeInfo.IsAvailable && typeof(RfbVncClient).Assembly is not null,
-            hasSnapshotsAndCloning: !string.IsNullOrWhiteSpace(RuntimeInfo.QemuImgPath) && File.Exists(RuntimeInfo.QemuImgPath),
+            hasWhpxDetection: (WhpxReport?.Status.ToString() ?? "Unknown") != "Unknown",
+            hasEmbeddedVncDisplay: typeof(RfbVncClient).GetMethod(
+                "SendClipboardTextAsync",
+                BindingFlags.Public | BindingFlags.Instance) is not null,
+            hasSnapshotsAndCloning: TypeExists("WinQemu.Storage.SnapshotManager") &&
+                                    TypeExists("WinQemu.Storage.CloneManager") &&
+                                    !string.IsNullOrWhiteSpace(RuntimeInfo.QemuImgPath) &&
+                                    File.Exists(RuntimeInfo.QemuImgPath),
             hasWindows11NativeUi: RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
-            hasPackagingAndLicenses: RuntimeInfo.IsAvailable && Directory.Exists(Settings.VmStorageDirectory));
+            hasPackagingAndLicenses: HasPackagingOrLicenseFiles());
+
+    private static bool TypeExists(string fullName) =>
+        AppDomain.CurrentDomain.GetAssemblies().Any(assembly => assembly.GetType(fullName) is not null);
+
+    private static bool HasPackagingOrLicenseFiles()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var level = 0; level < 4 && directory is not null; level++)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "LICENSE")) ||
+                File.Exists(Path.Combine(directory.FullName, "THIRD_PARTY_NOTICES.md")))
+            {
+                return true;
+            }
+
+            directory = directory.Parent;
+        }
+
+        return false;
+    }
 
     public ValueTask DisposeAsync() => _processManager.DisposeAsync();
 }

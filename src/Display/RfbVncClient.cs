@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace WinQemu.Display;
@@ -33,6 +35,7 @@ public sealed class RfbVncClient : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly Lock _fbLock = new();
     private readonly HashSet<uint> _pressedKeysyms = [];
+    private readonly ConcurrentDictionary<int, uint> _keysymByVirtualKey = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private TcpClient? _tcpClient;
     private NetworkStream? _stream;
@@ -54,7 +57,8 @@ public sealed class RfbVncClient : IAsyncDisposable
     public async Task ConnectLocalhostAsync(
         int port,
         TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? password = null)
     {
         if (port is <= 0 or > 65535)
         {
@@ -68,6 +72,12 @@ public sealed class RfbVncClient : IAsyncDisposable
         var deadline = DateTimeOffset.UtcNow + effectiveTimeout;
         Exception? lastError = null;
 
+        // Reconnects reuse this instance; drop any previous connection first
+        // so retries cannot leak sockets.
+        try { _tcpClient?.Dispose(); } catch { }
+        _tcpClient = null;
+        _stream = null;
+
         while (DateTimeOffset.UtcNow < deadline)
         {
             var client = new TcpClient();
@@ -80,7 +90,7 @@ public sealed class RfbVncClient : IAsyncDisposable
                 _tcpClient = client;
                 _stream = client.GetStream();
 
-                await PerformHandshakeAsync(_stream, timeoutCts.Token).ConfigureAwait(false);
+                await PerformHandshakeAsync(_stream, timeoutCts.Token, password).ConfigureAwait(false);
                 Interlocked.Exchange(ref _isConnected, 1);
                 _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(_disposeCts.Token));
 
@@ -98,6 +108,12 @@ public sealed class RfbVncClient : IAsyncDisposable
                 client.Dispose();
                 lastError = ex;
                 break;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException)
+            {
+                // Authentication/protocol failures cannot be fixed by retrying.
+                client.Dispose();
+                throw;
             }
             catch (Exception ex)
             {
@@ -174,16 +190,65 @@ public sealed class RfbVncClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Sends a physical virtual key. The keysym is computed from the shift state
+    /// captured on key-down and recorded per virtual key; the matching key-up
+    /// reuses that exact keysym even if Shift has since changed (issue #38).
+    /// </summary>
+    public async Task SendVirtualKeyEventAsync(
+        int virtualKey,
+        bool isDown,
+        bool shiftPressed = false,
+        CancellationToken cancellationToken = default)
+    {
+        uint keysym;
+        if (isDown)
+        {
+            keysym = MapWindowsVirtualKeyToX11Keysym(virtualKey, shiftPressed);
+            // Auto-repeat re-sends key-down with the *current* Shift state; the
+            // guest still holds the keysym from the first press, so keep it
+            // until the matching release.
+            if (!_keysymByVirtualKey.TryAdd(virtualKey, keysym))
+            {
+                keysym = _keysymByVirtualKey[virtualKey];
+            }
+        }
+        else if (!_keysymByVirtualKey.TryRemove(virtualKey, out keysym))
+        {
+            // Already released (e.g. by ReleaseAllPressedKeysAsync); sending a
+            // second, possibly differently-shifted key-up would be spurious.
+            return;
+        }
+
+        await SendKeyEventAsync(keysym, isDown, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Overload kept for callers that already hold a virtual-key code.</summary>
+    public Task SendKeyEventAsync(int virtualKey, bool isDown, bool shiftPressed = false, CancellationToken cancellationToken = default) =>
+        SendVirtualKeyEventAsync(virtualKey, isDown, shiftPressed, cancellationToken);
+
+    /// <summary>
     /// Releases all currently pressed keys when focus leaves the guest view so keys never stick (§31).
+    /// Also clears the per-virtual-key map so a later key-up cannot re-send a shifted keysym.
     /// </summary>
     public async Task ReleaseAllPressedKeysAsync(CancellationToken cancellationToken = default)
     {
-        uint[] keysToRelease;
+        var keysToRelease = new HashSet<uint>();
         lock (_pressedKeysyms)
         {
-            keysToRelease = _pressedKeysyms.ToArray();
+            foreach (var key in _pressedKeysyms)
+            {
+                keysToRelease.Add(key);
+            }
+
             _pressedKeysyms.Clear();
         }
+
+        foreach (var keysym in _keysymByVirtualKey.Values)
+        {
+            keysToRelease.Add(keysym);
+        }
+
+        _keysymByVirtualKey.Clear();
 
         foreach (var key in keysToRelease)
         {
@@ -270,11 +335,12 @@ public sealed class RfbVncClient : IAsyncDisposable
     /// Sends host clipboard text to guest via RFB ClientCutText (§32).
     /// Never throws if clipboard synchronization fails.
     /// </summary>
-    public async Task SendClipboardTextAsync(string text, CancellationToken cancellationToken = default)
+    /// <returns>True only when the text was actually written to a live connection.</returns>
+    public async Task<bool> SendClipboardTextAsync(string text, CancellationToken cancellationToken = default)
     {
         if (!IsConnected || _stream is null || string.IsNullOrEmpty(text))
         {
-            return;
+            return false;
         }
 
         try
@@ -285,10 +351,12 @@ public sealed class RfbVncClient : IAsyncDisposable
             BinaryPrimitives.WriteUInt32BigEndian(msg.AsSpan(4, 4), (uint)bytes.Length);
             bytes.CopyTo(msg.AsSpan(8));
             await SendBytesAsync(msg, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch
         {
             // Per §32: Clipboard failures must never crash or hang the VM.
+            return false;
         }
     }
 
@@ -367,7 +435,43 @@ public sealed class RfbVncClient : IAsyncDisposable
         };
     }
 
-    private async Task PerformHandshakeAsync(NetworkStream stream, CancellationToken cancellationToken)
+    // RFB VNC Authentication (security type 2): server sends a 16-byte
+    // challenge; client replies with the challenge DES-ECB encrypted under a
+    // key derived from the password (first 8 UTF-8 bytes, zero-padded, each
+    // byte bit-reversed per the RFB specification).
+    private static async Task PerformVncDesChallengeResponseAsync(NetworkStream stream, string password, CancellationToken cancellationToken)
+    {
+        var challenge = new byte[16];
+        await ReadExactAsync(stream, challenge, cancellationToken).ConfigureAwait(false);
+
+        var passwordBytes = Encoding.UTF8.GetBytes(password);
+        var key = new byte[8];
+        for (var i = 0; i < Math.Min(8, passwordBytes.Length); i++)
+        {
+            key[i] = ReverseBits(passwordBytes[i]);
+        }
+
+        using var des = DES.Create();
+        des.Mode = CipherMode.ECB;
+        des.Padding = PaddingMode.None;
+        des.Key = key;
+        using var encryptor = des.CreateEncryptor();
+        var response = encryptor.TransformFinalBlock(challenge, 0, challenge.Length);
+        await stream.WriteAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static byte ReverseBits(byte value)
+    {
+        byte result = 0;
+        for (var i = 0; i < 8; i++)
+        {
+            result = (byte)((result << 1) | ((value >> i) & 1));
+        }
+
+        return result;
+    }
+
+    private async Task PerformHandshakeAsync(NetworkStream stream, CancellationToken cancellationToken, string? password = null)
     {
         // 1. Read Server ProtocolVersion (12 bytes: "RFB 003.008\n")
         var versionBuf = new byte[12];
@@ -398,13 +502,34 @@ public sealed class RfbVncClient : IAsyncDisposable
 
         var secTypes = new byte[secCount];
         await ReadExactAsync(stream, secTypes, cancellationToken).ConfigureAwait(false);
-        if (!secTypes.Contains((byte)1))
+
+        // Issue #10: prefer VNC Authentication (2) when offered and a password
+        // was supplied; otherwise fall back to None (1). If the server requires
+        // authentication but no password is available, fail cleanly.
+        byte selectedSecurityType;
+        if (secTypes.Contains((byte)2) && !string.IsNullOrEmpty(password))
         {
-            throw new InvalidOperationException("Local VNC server does not offer SecurityType None (1).");
+            selectedSecurityType = 2;
+        }
+        else if (secTypes.Contains((byte)1))
+        {
+            selectedSecurityType = 1;
+        }
+        else if (secTypes.Contains((byte)2))
+        {
+            throw new InvalidOperationException("Local VNC server requires VNC authentication (SecurityType 2) but no VNC password was provided.");
+        }
+        else
+        {
+            throw new InvalidOperationException("Local VNC server offers neither SecurityType None (1) nor VNC Authentication (2).");
         }
 
-        // Select SecurityType = 1 (None)
-        await stream.WriteAsync(new byte[] { 1 }, cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(new byte[] { selectedSecurityType }, cancellationToken).ConfigureAwait(false);
+
+        if (selectedSecurityType == 2)
+        {
+            await PerformVncDesChallengeResponseAsync(stream, password!, cancellationToken).ConfigureAwait(false);
+        }
 
         // Read 4-byte SecurityResult (0 = OK)
         var secResultBuf = new byte[4];
@@ -412,7 +537,27 @@ public sealed class RfbVncClient : IAsyncDisposable
         var secResult = BinaryPrimitives.ReadUInt32BigEndian(secResultBuf);
         if (secResult != 0)
         {
-            throw new InvalidOperationException($"VNC security handshake failed with status {secResult}.");
+            // RFB 3.8 follows a failed result with a reason string; read it so
+            // the user sees "authentication failed" rather than a timeout.
+            var reason = string.Empty;
+            try
+            {
+                var reasonLenBuf = new byte[4];
+                await ReadExactAsync(stream, reasonLenBuf, cancellationToken).ConfigureAwait(false);
+                var reasonLen = BinaryPrimitives.ReadUInt32BigEndian(reasonLenBuf);
+                if (reasonLen is > 0 and <= 1024)
+                {
+                    var reasonBuf = new byte[reasonLen];
+                    await ReadExactAsync(stream, reasonBuf, cancellationToken).ConfigureAwait(false);
+                    reason = Encoding.UTF8.GetString(reasonBuf);
+                }
+            }
+            catch
+            {
+            }
+
+            throw new InvalidOperationException(
+                $"VNC authentication failed (status {secResult}){(string.IsNullOrWhiteSpace(reason) ? "." : $": {reason}")}");
         }
 
         // 3. Send ClientInit (shared = 1)
@@ -423,6 +568,17 @@ public sealed class RfbVncClient : IAsyncDisposable
         await ReadExactAsync(stream, serverInitBuf, cancellationToken).ConfigureAwait(false);
         var width = BinaryPrimitives.ReadUInt16BigEndian(serverInitBuf.AsSpan(0, 2));
         var height = BinaryPrimitives.ReadUInt16BigEndian(serverInitBuf.AsSpan(2, 2));
+
+        // ServerInit advertises the server's NATIVE format; the client's
+        // SetPixelFormat request (sent right after) asks for 32bpp BGRA and a
+        // conforming server translates. Rejecting a server that starts in
+        // e.g. 16-bit RGB565 would break a connection that used to work.
+        var bitsPerPixel = serverInitBuf[4];
+        if (bitsPerPixel is not (8 or 16 or 32))
+        {
+            throw new InvalidDataException($"VNC ServerInit bits-per-pixel {bitsPerPixel} is invalid.");
+        }
+
         var nameLen = BinaryPrimitives.ReadUInt32BigEndian(serverInitBuf.AsSpan(20, 4));
         if (nameLen > 1024 * 1024)
         {
@@ -528,6 +684,11 @@ public sealed class RfbVncClient : IAsyncDisposable
                             try { ServerClipboardReceived?.Invoke(this, text); } catch { }
                         }
                         break;
+
+                    default:
+                        // Issue #30: an unknown message type means the stream is
+                        // desynchronised; disconnect cleanly instead of guessing.
+                        throw new InvalidDataException($"Unknown VNC server message type {msgTypeBuf[0]}.");
                 }
             }
         }
@@ -541,6 +702,18 @@ public sealed class RfbVncClient : IAsyncDisposable
         finally
         {
             Interlocked.Exchange(ref _isConnected, 0);
+            _keysymByVirtualKey.Clear();
+            lock (_pressedKeysyms)
+            {
+                _pressedKeysyms.Clear();
+            }
+
+            // Close the socket on every exit path (fault included) so a
+            // disconnected client never keeps the port open.
+            try { _tcpClient?.Dispose(); } catch { }
+            _tcpClient = null;
+            _stream = null;
+
             try { Disconnected?.Invoke(this, fault); } catch { }
         }
     }
@@ -569,6 +742,11 @@ public sealed class RfbVncClient : IAsyncDisposable
                 {
                     throw new InvalidDataException($"VNC DesktopSize ({rw}x{rh}) exceeds safety limit.");
                 }
+
+                // Every accepted size must reach the decoder: discarding a
+                // rapid second resize would leave the raw decoder clipping to
+                // the old dimensions. Allocation churn is bounded by the
+                // 256 MiB cap above, and presentation coalesces frames.
                 lock (_fbLock)
                 {
                     if (rw != FramebufferWidth || rh != FramebufferHeight)
@@ -635,7 +813,12 @@ public sealed class RfbVncClient : IAsyncDisposable
                     BlitRawRectangleLocked(rx, ry, rw, rh, rectBytes);
                 }
                 dirtyRects.Add(new DirtyRect(rx, ry, rw, rh));
+                continue;
             }
+
+            // Issue #30: an encoding we did not negotiate (e.g. ZRLE) would be
+            // parsed as the next rect header and desynchronise the stream.
+            throw new InvalidDataException($"Unknown VNC rectangle encoding {encoding}.");
         }
 
         if (dirtyRects.Count > 0)
@@ -765,6 +948,7 @@ public sealed class RfbVncClient : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Interlocked.Exchange(ref _isConnected, 0);
+        _keysymByVirtualKey.Clear();
         await _disposeCts.CancelAsync().ConfigureAwait(false);
         try { _tcpClient?.Dispose(); } catch { }
         if (_receiveLoopTask is not null)

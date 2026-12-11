@@ -29,6 +29,11 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: WinQemu.App.exe
         PortableCommandAlias: winqemu
+    # TEMPLATE ONLY - not a submission-ready manifest. At release time,
+    # generate the real InstallerUrl (a published GitHub Release asset; no
+    # workflow creates one yet) and replace the hash placeholder below with
+    # the SHA-256 of the actual WinQemu-win-x64.zip before publishing to
+    # winget-pkgs. License: MIT is backed by the LICENSE file at repo root.
     InstallerUrl: https://github.com/palaashatri/winqemufrontend/releases/download/v1.0.0/WinQemu-win-x64.zip
     # Populated by the release workflow with the SHA-256 of WinQemu-win-x64.zip before publishing to winget-pkgs
     InstallerSha256: <RELEASE_ARCHIVE_SHA256>

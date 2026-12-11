@@ -38,12 +38,16 @@ public sealed class QmpClient : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
     private Stream? _stream;
-    private StreamReader? _reader;
+    private CappedLineReader? _lineReader;
     private StreamWriter? _writer;
     private TcpClient? _tcpClient;
     private Task? _readLoopTask;
     private long _nextRequestId;
     private int _isConnected;
+    private int _connectedGeneration;
+    private int _generation;
+    private int _negotiatedGeneration;
+    private int _disposedFlag;
 
     public QmpGreeting? Greeting { get; private set; }
     public bool IsConnected => Volatile.Read(ref _isConnected) == 1;
@@ -121,10 +125,20 @@ public sealed class QmpClient : IAsyncDisposable
         var timeout = connectTimeout ?? TimeSpan.FromSeconds(5);
 
         var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        // One deadline for connect + greeting + negotiation: the TCP path
+        // applies its timeout the same way, and a caller without a token
+        // (the default UI start) would otherwise hang on a silent server.
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
         try
         {
-            await pipe.ConnectAsync((int)timeout.TotalMilliseconds, cancellationToken).ConfigureAwait(false);
-            await AttachStreamAndNegotiateAsync(pipe, cancellationToken).ConfigureAwait(false);
+            await pipe.ConnectAsync((int)timeout.TotalMilliseconds, timeoutCts.Token).ConfigureAwait(false);
+            await AttachStreamAndNegotiateAsync(pipe, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw new TimeoutException($"Timed out starting QMP over named pipe '{pipeName}' after {timeout}.");
         }
         catch
         {
@@ -138,45 +152,184 @@ public sealed class QmpClient : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        _stream = stream;
-        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        _reader = new StreamReader(stream, utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 8192, leaveOpen: true);
-        _writer = new StreamWriter(stream, utf8NoBom, bufferSize: 8192, leaveOpen: true) { AutoFlush = true };
+        var generation = Interlocked.Increment(ref _generation);
 
-        // 1. Read greeting line before starting read loop
-        string? greetingLine = null;
-        while (greetingLine is null)
+        // Fully tear down any previous read loop before attaching a new stream,
+        // so a stale loop cannot clear state belonging to this generation.
+        var previousTask = _readLoopTask;
+        var previousStream = _stream;
+        if (previousTask is not null)
         {
-            var line = await _reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)
-                ?? throw new EndOfStreamException("QMP stream closed before greeting was received.");
-
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                continue;
-            }
-
-            RawTrafficLogged?.Invoke(this, $"<- {line}");
-            var node = JsonNode.Parse(line) as JsonObject
-                ?? throw new InvalidDataException("Malformed QMP greeting JSON.");
-
-            if (node["QMP"] is JsonObject qmpObj)
-            {
-                var verObj = qmpObj["version"]?["qemu"] as JsonObject;
-                var pkg = qmpObj["version"]?["package"]?.GetValue<string>() ?? string.Empty;
-                var major = verObj?["major"]?.GetValue<int>() ?? 0;
-                var minor = verObj?["minor"]?.GetValue<int>() ?? 0;
-                var micro = verObj?["micro"]?.GetValue<int>() ?? 0;
-                Greeting = new QmpGreeting($"{major}.{minor}.{micro} {pkg}".Trim(), major, minor, micro);
-                greetingLine = line;
-            }
+            Interlocked.Exchange(ref _isConnected, 0);
+            try { if (previousStream is not null) await previousStream.DisposeAsync().ConfigureAwait(false); } catch { }
+            try { await previousTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            _readLoopTask = null;
         }
 
-        Interlocked.Exchange(ref _isConnected, 1);
-        _readLoopTask = Task.Run(() => ReadLoopAsync(_disposeCts.Token));
+        FaultPendingRequests(new IOException("QMP connection replaced."));
 
-        // 2. Negotiate capabilities
-        await ExecuteAsync("qmp_capabilities", arguments: null, timeout: TimeSpan.FromSeconds(5), cancellationToken)
-            .ConfigureAwait(false);
+        _stream = stream;
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var lineReader = new CappedLineReader(stream);
+        _lineReader = lineReader;
+        _writer = new StreamWriter(stream, utf8NoBom, bufferSize: 8192, leaveOpen: true) { AutoFlush = true };
+
+        try
+        {
+            // 1. Read greeting line before starting read loop
+            string? greetingLine = null;
+            while (greetingLine is null)
+            {
+                var line = await lineReader.ReadLineAsync(cancellationToken).ConfigureAwait(false)
+                    ?? throw new EndOfStreamException("QMP stream closed before greeting was received.");
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                RaiseRawTrafficLogged($"<- {line}");
+                var node = JsonNode.Parse(line) as JsonObject
+                    ?? throw new InvalidDataException("Malformed QMP greeting JSON.");
+
+                if (node["QMP"] is JsonObject qmpObj)
+                {
+                    var verObj = qmpObj["version"]?["qemu"] as JsonObject;
+                    var pkg = qmpObj["version"]?["package"]?.GetValue<string>() ?? string.Empty;
+                    var major = verObj?["major"]?.GetValue<int>() ?? 0;
+                    var minor = verObj?["minor"]?.GetValue<int>() ?? 0;
+                    var micro = verObj?["micro"]?.GetValue<int>() ?? 0;
+                    Greeting = new QmpGreeting($"{major}.{minor}.{micro} {pkg}".Trim(), major, minor, micro);
+                    greetingLine = line;
+                }
+            }
+
+            Volatile.Write(ref _connectedGeneration, generation);
+            Interlocked.Exchange(ref _isConnected, 1);
+            _readLoopTask = Task.Run(() => ReadLoopAsync(lineReader, generation, _disposeCts.Token));
+
+            // 2. Negotiate capabilities
+            await ExecuteAsync("qmp_capabilities", arguments: null, timeout: TimeSpan.FromSeconds(5), cancellationToken)
+                .ConfigureAwait(false);
+            if (Volatile.Read(ref _connectedGeneration) != generation)
+            {
+                // The read loop already observed EOF and cleared the connection;
+                // reporting success here would hand out a dead client.
+                throw new InvalidOperationException("QMP server closed the connection during capability negotiation.");
+            }
+
+            Volatile.Write(ref _negotiatedGeneration, generation);
+        }
+        catch
+        {
+            // Tear down this generation cleanly so a retry starts fresh.
+            if (generation == Volatile.Read(ref _generation))
+            {
+                Interlocked.Exchange(ref _isConnected, 0);
+                var task = _readLoopTask;
+                try { await stream.DisposeAsync().ConfigureAwait(false); } catch { }
+                if (task is not null)
+                {
+                    try { await task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+                }
+
+                if (ReferenceEquals(_readLoopTask, task))
+                {
+                    _readLoopTask = null;
+                }
+            }
+
+            throw;
+        }
+    }
+
+    private void RaiseRawTrafficLogged(string line)
+    {
+        var handler = RawTrafficLogged;
+        if (handler is null)
+        {
+            return;
+        }
+
+        foreach (var subscriber in handler.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<string>)subscriber)(this, line);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void FaultPendingRequests(Exception fault)
+    {
+        foreach (var kvp in _pendingRequests)
+        {
+            if (_pendingRequests.TryRemove(kvp.Key, out var pending))
+            {
+                pending.TrySetException(fault);
+            }
+        }
+    }
+
+    private sealed class CappedLineReader(Stream stream)
+    {
+        private const int MaxLineBytes = 1024 * 1024;
+        private readonly byte[] _buffer = new byte[8192];
+        private int _pos;
+        private int _len;
+
+        public async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            using var ms = new MemoryStream();
+            while (true)
+            {
+                if (_pos >= _len)
+                {
+                    _len = await stream.ReadAsync(_buffer.AsMemory(0, _buffer.Length), cancellationToken).ConfigureAwait(false);
+                    _pos = 0;
+                    if (_len <= 0)
+                    {
+                        if (ms.Length == 0)
+                        {
+                            return null;
+                        }
+
+                        break;
+                    }
+                }
+
+                var b = _buffer[_pos++];
+                if (b == (byte)'\n')
+                {
+                    var bytes = ms.ToArray();
+                    var len = bytes.Length;
+                    if (len > 0 && bytes[len - 1] == (byte)'\r')
+                    {
+                        len--;
+                    }
+
+                    return Encoding.UTF8.GetString(bytes, 0, len);
+                }
+
+                ms.WriteByte(b);
+                if (ms.Length > MaxLineBytes)
+                {
+                    throw new InvalidDataException("QMP line exceeded the 1 MiB limit.");
+                }
+            }
+
+            var tail = ms.ToArray();
+            var tailLen = tail.Length;
+            if (tailLen > 0 && tail[tailLen - 1] == (byte)'\r')
+            {
+                tailLen--;
+            }
+
+            return Encoding.UTF8.GetString(tail, 0, tailLen);
+        }
     }
 
     public async Task<JsonObject> ExecuteAsync(
@@ -215,12 +368,15 @@ public sealed class QmpClient : IAsyncDisposable
             await _writeLock.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
             try
             {
-                RawTrafficLogged?.Invoke(this, $"-> {serialized}");
+                RaiseRawTrafficLogged($"-> {serialized}");
                 await _writer.WriteLineAsync(serialized.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
             }
             finally
             {
-                _writeLock.Release();
+                // The client may have been disposed while this command was in
+                // flight; releasing a disposed semaphore must not mask the
+                // command's own result with an ObjectDisposedException.
+                try { _writeLock.Release(); } catch (ObjectDisposedException) { }
             }
 
             await using var reg = timeoutCts.Token.Register(() =>
@@ -408,14 +564,14 @@ public sealed class QmpClient : IAsyncDisposable
         return response.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private async Task ReadLoopAsync(CancellationToken cancellationToken)
+    private async Task ReadLoopAsync(CappedLineReader reader, int generation, CancellationToken cancellationToken)
     {
         Exception? disconnectReason = null;
         try
         {
-            while (!cancellationToken.IsCancellationRequested && _reader is not null)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await _reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     disconnectReason = new EndOfStreamException("QMP connection closed by remote host.");
@@ -427,7 +583,7 @@ public sealed class QmpClient : IAsyncDisposable
                     continue;
                 }
 
-                RawTrafficLogged?.Invoke(this, $"<- {line}");
+                RaiseRawTrafficLogged($"<- {line}");
 
                 JsonObject? obj;
                 try
@@ -436,7 +592,7 @@ public sealed class QmpClient : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
-                    RawTrafficLogged?.Invoke(this, $"[QMP Malformed JSON Ignored]: {ex.Message}");
+                    RaiseRawTrafficLogged($"[QMP Malformed JSON Ignored]: {ex.Message}");
                     continue;
                 }
 
@@ -446,12 +602,31 @@ public sealed class QmpClient : IAsyncDisposable
                 }
 
                 // 1. Check if this is an asynchronous QMP event
-                if (obj["event"]?.GetValue<string>() is { } eventName && !string.IsNullOrWhiteSpace(eventName))
+                string? eventName = null;
+                try
                 {
-                    var tsObj = obj["timestamp"] as JsonObject;
-                    var seconds = tsObj?["seconds"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    var micros = tsObj?["microseconds"]?.GetValue<long>() ?? 0;
-                    var timestamp = DateTimeOffset.FromUnixTimeSeconds(seconds).AddTicks(micros * 10);
+                    eventName = obj["event"]?.GetValue<string>();
+                }
+                catch
+                {
+                    eventName = null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(eventName))
+                {
+                    DateTimeOffset timestamp;
+                    try
+                    {
+                        var tsObj = obj["timestamp"] as JsonObject;
+                        var seconds = tsObj?["seconds"]?.GetValue<long>() ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        var micros = tsObj?["microseconds"]?.GetValue<long>() ?? 0;
+                        timestamp = DateTimeOffset.FromUnixTimeSeconds(seconds).AddTicks(micros * 10);
+                    }
+                    catch
+                    {
+                        timestamp = DateTimeOffset.UtcNow;
+                    }
+
                     var data = obj["data"] as JsonObject;
 
                     var evt = new QmpEventMessage(eventName, timestamp, data, line);
@@ -459,8 +634,9 @@ public sealed class QmpClient : IAsyncDisposable
                     {
                         EventReceived?.Invoke(this, evt);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        RaiseRawTrafficLogged($"[QMP Event handler error]: {ex.Message}");
                     }
                     continue;
                 }
@@ -494,30 +670,39 @@ public sealed class QmpClient : IAsyncDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _isConnected, 0);
-            var fault = disconnectReason ?? new IOException("QMP client disconnected.");
-            foreach (var kvp in _pendingRequests)
+            // Atomic transition: only the loop that owns the current connected
+            // generation may clear the connection state. A check-then-act here
+            // could clear a freshly attached generation's state.
+            if (Interlocked.CompareExchange(ref _connectedGeneration, 0, generation) == generation)
             {
-                if (_pendingRequests.TryRemove(kvp.Key, out var pending))
-                {
-                    pending.TrySetException(fault);
-                }
-            }
+                Interlocked.Exchange(ref _isConnected, 0);
+                var fault = disconnectReason ?? new IOException("QMP client disconnected.");
+                FaultPendingRequests(fault);
 
-            try
-            {
-                Disconnected?.Invoke(this, disconnectReason);
-            }
-            catch
-            {
+                if (generation == Volatile.Read(ref _negotiatedGeneration))
+                {
+                    try
+                    {
+                        Disconnected?.Invoke(this, disconnectReason);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) == 1)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _generation);
         Interlocked.Exchange(ref _isConnected, 0);
-        await _disposeCts.CancelAsync().ConfigureAwait(false);
+        try { await _disposeCts.CancelAsync().ConfigureAwait(false); } catch { }
 
         try { _tcpClient?.Dispose(); } catch { }
         try { if (_stream is not null) await _stream.DisposeAsync().ConfigureAwait(false); } catch { }
@@ -527,7 +712,9 @@ public sealed class QmpClient : IAsyncDisposable
             try { await _readLoopTask.ConfigureAwait(false); } catch { }
         }
 
-        _writeLock.Dispose();
-        _disposeCts.Dispose();
+        // _writeLock and _disposeCts are intentionally not disposed: in-flight
+        // commands may still be waiting on/releasing them, and disposing would
+        // turn their normal completion into ObjectDisposedException. They hold
+        // no unmanaged resources, so GC reclaims them.
     }
 }

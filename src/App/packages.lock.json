@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0-windows10.0.22621": {
+      "Microsoft.Windows.SDK.BuildTools": {
+        "type": "Direct",
+        "requested": "[10.0.26100.1742, )",
+        "resolved": "10.0.26100.1742",
+        "contentHash": "ypcHjr4KEi6xQhgClnbXoANHcyyX/QsC4Rky4igs6M4GiDa+weegPo8JuV/VMxqrZCV4zlqDsp2krgkN7ReAAg=="
+      },
+      "Microsoft.WindowsAppSDK": {
+        "type": "Direct",
+        "requested": "[1.6.250205002, )",
+        "resolved": "1.6.250205002",
+        "contentHash": "zcOHaqII9erAmn3w3MP5rSmBzWf/IC8yU4nPCtwDquhy3vadW6Pm/0lOvnOCcZNN6TztPPODl9CQqDKSAGCeHQ==",
+        "dependencies": {
+          "Microsoft.Web.WebView2": "1.0.2651.64",
+          "Microsoft.Windows.SDK.BuildTools": "10.0.22621.756"
+        }
+      },
+      "Microsoft.Web.WebView2": {
+        "type": "Transitive",
+        "resolved": "1.0.2651.64",
+        "contentHash": "f5sc/vcAoTCTEW7Nqzp4galAuTRguZViw8ksn+Nx2uskEBPm0/ubzy6gVjvXS/P96jLS89C8T9I0hPc417xpNg=="
+      },
+      "winqemu.core": {
+        "type": "Project"
+      },
+      "winqemu.display": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )"
+        }
+      },
+      "winqemu.firmware": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Qemu": "[1.0.0, )"
+        }
+      },
+      "winqemu.integration": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Qemu": "[1.0.0, )",
+          "WinQemu.Security": "[1.0.0, )",
+          "WinQemu.Storage": "[1.0.0, )"
+        }
+      },
+      "winqemu.native.guestdisplay": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Display": "[1.0.0, )"
+        }
+      },
+      "winqemu.networking": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Qemu": "[1.0.0, )"
+        }
+      },
+      "winqemu.qemu": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )"
+        }
+      },
+      "winqemu.security": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Qemu": "[1.0.0, )"
+        }
+      },
+      "winqemu.storage": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )",
+          "WinQemu.Qemu": "[1.0.0, )"
+        }
+      }
+    },
+    "net10.0-windows10.0.22621/win-arm64": {
+      "Microsoft.WindowsAppSDK": {
+        "type": "Direct",
+        "requested": "[1.6.250205002, )",
+        "resolved": "1.6.250205002",
+        "contentHash": "zcOHaqII9erAmn3w3MP5rSmBzWf/IC8yU4nPCtwDquhy3vadW6Pm/0lOvnOCcZNN6TztPPODl9CQqDKSAGCeHQ==",
+        "dependencies": {
+          "Microsoft.Web.WebView2": "1.0.2651.64",
+          "Microsoft.Windows.SDK.BuildTools": "10.0.22621.756"
+        }
+      },
+      "Microsoft.Web.WebView2": {
+        "type": "Transitive",
+        "resolved": "1.0.2651.64",
+        "contentHash": "f5sc/vcAoTCTEW7Nqzp4galAuTRguZViw8ksn+Nx2uskEBPm0/ubzy6gVjvXS/P96jLS89C8T9I0hPc417xpNg=="
+      }
+    },
+    "net10.0-windows10.0.22621/win-x64": {
+      "Microsoft.WindowsAppSDK": {
+        "type": "Direct",
+        "requested": "[1.6.250205002, )",
+        "resolved": "1.6.250205002",
+        "contentHash": "zcOHaqII9erAmn3w3MP5rSmBzWf/IC8yU4nPCtwDquhy3vadW6Pm/0lOvnOCcZNN6TztPPODl9CQqDKSAGCeHQ==",
+        "dependencies": {
+          "Microsoft.Web.WebView2": "1.0.2651.64",
+          "Microsoft.Windows.SDK.BuildTools": "10.0.22621.756"
+        }
+      },
+      "Microsoft.Web.WebView2": {
+        "type": "Transitive",
+        "resolved": "1.0.2651.64",
+        "contentHash": "f5sc/vcAoTCTEW7Nqzp4galAuTRguZViw8ksn+Nx2uskEBPm0/ubzy6gVjvXS/P96jLS89C8T9I0hPc417xpNg=="
+      }
+    }
+  }
+}

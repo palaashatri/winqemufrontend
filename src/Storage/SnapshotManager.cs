@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using WinQemu.Core.Configuration;
+using WinQemu.Core.Lifecycle;
 using WinQemu.Core.Models;
 using WinQemu.Qemu.Processes;
 using WinQemu.Qemu.QemuImg;
@@ -37,6 +38,14 @@ public sealed class SnapshotManager
             catalog = new VmSnapshotCatalog { VmId = vm.Identity.Id };
         }
 
+        // Drop catalog entries whose tags cannot safely reach HMP/qemu-img (issue #29).
+        catalog.Snapshots.RemoveAll(s => !IsValidSnapshotTag(s.Tag));
+        if (catalog.CurrentSnapshotId is not null &&
+            !catalog.Snapshots.Any(s => string.Equals(s.Id, catalog.CurrentSnapshotId, StringComparison.Ordinal)))
+        {
+            catalog.CurrentSnapshotId = null;
+        }
+
         // Reconcile against actual qcow2 disk snapshots when qemu-img is available and VM is offline
         var addedImportedSnapshots = false;
         var primaryDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk" && d.Format.Equals("qcow2", StringComparison.OrdinalIgnoreCase));
@@ -47,6 +56,11 @@ public sealed class SnapshotManager
                 var inspection = await qemuImg.InspectAsync(primaryDisk.Path, cancellationToken).ConfigureAwait(false);
                 foreach (var diskSnap in inspection.Snapshots)
                 {
+                    if (!IsValidSnapshotTag(diskSnap.Name))
+                    {
+                        continue;
+                    }
+
                     if (!catalog.Snapshots.Any(s => string.Equals(s.Tag, diskSnap.Name, StringComparison.Ordinal)))
                     {
                         var stableId = $"qcow2_{diskSnap.Name}";
@@ -94,12 +108,18 @@ public sealed class SnapshotManager
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
         ArgumentNullException.ThrowIfNull(qemuImg);
 
-        var primaryDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk")
-            ?? throw new InvalidOperationException("VM has no disk attached to snapshot.");
+        await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
 
-        if (!string.Equals(primaryDisk.Format, "qcow2", StringComparison.OrdinalIgnoreCase))
+        var qcow2Disks = GetQcow2Disks(vm);
+        if (qcow2Disks.Count == 0)
         {
-            throw new InvalidOperationException($"Snapshots require a QCOW2 disk image (current format: {primaryDisk.Format}).");
+            var anyDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk");
+            if (anyDisk is null)
+            {
+                throw new InvalidOperationException("VM has no disk attached to snapshot.");
+            }
+
+            throw new InvalidOperationException($"Snapshots require a QCOW2 disk image (current format: {anyDisk.Format}).");
         }
 
         var catalog = await LoadCatalogAsync(vm, qemuImg, cancellationToken).ConfigureAwait(false);
@@ -109,13 +129,22 @@ public sealed class SnapshotManager
 
         if (activeSession is not null && activeSession.StateMachine.IsActiveProcessState)
         {
-            // Online live snapshot via QMP savevm with optional QGA filesystem freeze (§36, §44)
-            var frozen = false;
-            if (activeSession.GuestAgent is not null)
+            // Online live snapshot via QMP savevm with a mandatory QGA filesystem freeze (sections 36 and 44, issue #42)
+            if (activeSession.GuestAgent is null)
             {
-                frozen = await activeSession.GuestAgent.FsFreezeAsync(cancellationToken).ConfigureAwait(false);
+                throw new InvalidOperationException(
+                    "Refusing to take a live snapshot without a successful guest filesystem freeze: the guest agent (QGA) is not available, so the snapshot would be unfrozen.");
             }
 
+            var frozen = await activeSession.GuestAgent.FsFreezeAsync(cancellationToken).ConfigureAwait(false);
+            if (!frozen)
+            {
+                throw new InvalidOperationException(
+                    "Refusing to take a live snapshot without a successful guest filesystem freeze: QGA fsfreeze failed or was not acknowledged. Shut the VM down and take an offline snapshot instead.");
+            }
+
+            var snapshotTaken = false;
+            var thawFailed = false;
             try
             {
                 var hmpOut = await activeSession.Qmp.HumanMonitorCommandAsync($"savevm {tag}", cancellationToken)
@@ -126,23 +155,39 @@ public sealed class SnapshotManager
                     throw new InvalidOperationException($"QEMU savevm reported an error: {hmpOut.Trim()}");
                 }
                 includesRam = true;
+                snapshotTaken = true;
             }
             finally
             {
-                if (frozen && activeSession.GuestAgent is not null)
+                var thawed = await activeSession.GuestAgent.FsThawAsync(cancellationToken).ConfigureAwait(false);
+                if (!thawed)
                 {
-                    await activeSession.GuestAgent.FsThawAsync(cancellationToken).ConfigureAwait(false);
+                    // Retry the thaw once before reporting the guest as still frozen.
+                    thawed = await activeSession.GuestAgent.FsThawAsync(cancellationToken).ConfigureAwait(false);
                 }
+
+                thawFailed = !thawed;
+            }
+
+            if (thawFailed)
+            {
+                throw new InvalidOperationException(
+                    snapshotTaken
+                        ? "The snapshot already taken (savevm completed) but the guest filesystem thaw failed after one retry; the guest may still be frozen. Restart the guest agent/QEMU session and verify filesystem state."
+                        : "The guest filesystem thaw failed after one retry; no snapshot was taken.");
             }
         }
         else
         {
-            // Offline disk snapshot via qemu-img snapshot -c (§44)
-            await qemuImg.CreateSnapshotAsync(primaryDisk.Path, tag, cancellationToken).ConfigureAwait(false);
-            var verify = await qemuImg.InspectAsync(primaryDisk.Path, cancellationToken).ConfigureAwait(false);
-            if (!verify.Snapshots.Any(s => string.Equals(s.Name, tag, StringComparison.Ordinal)))
+            // Offline disk snapshot via qemu-img snapshot -c on every qcow2 disk (issue #14)
+            foreach (var disk in qcow2Disks)
             {
-                throw new InvalidOperationException("QCOW2 image did not confirm creation of the snapshot.");
+                await qemuImg.CreateSnapshotAsync(disk.Path, tag, cancellationToken).ConfigureAwait(false);
+                var verify = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
+                if (!verify.Snapshots.Any(s => string.Equals(s.Name, tag, StringComparison.Ordinal)))
+                {
+                    throw new InvalidOperationException("QCOW2 image did not confirm creation of the snapshot.");
+                }
             }
         }
 
@@ -181,14 +226,25 @@ public sealed class SnapshotManager
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotId);
         ArgumentNullException.ThrowIfNull(qemuImg);
 
-        CloneManager.EnsureNoDependentLinkedClones(vm, allVms, "restore a snapshot on");
+        await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
+
+        await CloneManager.EnsureNoDependentLinkedClonesAsync(vm, allVms, "restore a snapshot on", qemuImg, cancellationToken)
+            .ConfigureAwait(false);
 
         var catalog = await LoadCatalogAsync(vm, qemuImg, cancellationToken).ConfigureAwait(false);
         var record = catalog.Snapshots.FirstOrDefault(s => string.Equals(s.Id, snapshotId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Snapshot '{snapshotId}' was not found.");
 
-        var primaryDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk")
-            ?? throw new InvalidOperationException("VM has no primary disk.");
+        if (vm.Storage.FirstOrDefault(d => d.Media == "disk") is null)
+        {
+            throw new InvalidOperationException("VM has no primary disk.");
+        }
+
+        var qcow2Disks = GetQcow2Disks(vm);
+        if (qcow2Disks.Count == 0)
+        {
+            throw new InvalidOperationException("Snapshots require at least one QCOW2 disk image.");
+        }
 
         if (activeSession is not null && activeSession.StateMachine.IsActiveProcessState)
         {
@@ -202,7 +258,28 @@ public sealed class SnapshotManager
         }
         else
         {
-            await qemuImg.ApplySnapshotAsync(primaryDisk.Path, record.Tag, cancellationToken).ConfigureAwait(false);
+            // Preflight every disk before touching any of them: restoring disk
+            // 1 and then failing on disk 2 would leave mixed disk states.
+            var missing = new List<string>();
+            foreach (var disk in qcow2Disks)
+            {
+                var inspection = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
+                if (!inspection.Snapshots.Any(s => string.Equals(s.Name, record.Tag, StringComparison.Ordinal)))
+                {
+                    missing.Add(disk.Path);
+                }
+            }
+
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Snapshot '{record.DisplayName}' ({record.Tag}) is missing on {missing.Count} disk(s): {string.Join(", ", missing)}. Nothing was restored.");
+            }
+
+            foreach (var disk in qcow2Disks)
+            {
+                await qemuImg.ApplySnapshotAsync(disk.Path, record.Tag, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         catalog.CurrentSnapshotId = record.Id;
@@ -248,14 +325,25 @@ public sealed class SnapshotManager
         ArgumentNullException.ThrowIfNull(vm);
         ArgumentNullException.ThrowIfNull(qemuImg);
 
-        CloneManager.EnsureNoDependentLinkedClones(vm, allVms, "delete a snapshot on");
+        await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
+
+        await CloneManager.EnsureNoDependentLinkedClonesAsync(vm, allVms, "delete a snapshot on", qemuImg, cancellationToken)
+            .ConfigureAwait(false);
 
         var catalog = await LoadCatalogAsync(vm, qemuImg, cancellationToken).ConfigureAwait(false);
         var record = catalog.Snapshots.FirstOrDefault(s => string.Equals(s.Id, snapshotId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Snapshot '{snapshotId}' was not found.");
 
-        var primaryDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk")
-            ?? throw new InvalidOperationException("VM has no primary disk.");
+        if (vm.Storage.FirstOrDefault(d => d.Media == "disk") is null)
+        {
+            throw new InvalidOperationException("VM has no primary disk.");
+        }
+
+        var qcow2Disks = GetQcow2Disks(vm);
+        if (qcow2Disks.Count == 0)
+        {
+            throw new InvalidOperationException("Snapshots require at least one QCOW2 disk image.");
+        }
 
         if (activeSession is not null && activeSession.StateMachine.IsActiveProcessState)
         {
@@ -268,9 +356,12 @@ public sealed class SnapshotManager
                 throw new InvalidOperationException($"QEMU delvm failed: {hmpOut.Trim()}");
             }
         }
-        else if (File.Exists(primaryDisk.Path))
+        else
         {
-            await qemuImg.DeleteSnapshotAsync(primaryDisk.Path, record.Tag, cancellationToken).ConfigureAwait(false);
+            foreach (var disk in qcow2Disks.Where(d => File.Exists(d.Path)))
+            {
+                await qemuImg.DeleteSnapshotAsync(disk.Path, record.Tag, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         // Re-parent any child snapshots to the deleted snapshot's parent
@@ -286,6 +377,58 @@ public sealed class SnapshotManager
         }
 
         await SaveCatalogAsync(vm, catalog, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsValidSnapshotTag(string? tag)
+    {
+        // ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$
+        if (string.IsNullOrEmpty(tag) || tag.Length > 64)
+        {
+            return false;
+        }
+
+        if (!char.IsAsciiLetterOrDigit(tag[0]))
+        {
+            return false;
+        }
+
+        foreach (var ch in tag.AsSpan(1))
+        {
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('_' or '.' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static IReadOnlyList<VmStorageDevice> GetQcow2Disks(VirtualMachine vm) =>
+        vm.Storage.Where(d =>
+            string.Equals(d.Media, "disk", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(d.Path) &&
+            (string.Equals(d.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
+             d.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+    private static async Task EnsureNotLockedWithoutLiveSessionAsync(
+        VirtualMachine vm,
+        ManagedVmSession? activeSession,
+        CancellationToken cancellationToken)
+    {
+        var isLive = activeSession is not null && activeSession.StateMachine.IsActiveProcessState;
+        if (isLive || string.IsNullOrWhiteSpace(vm.DirectoryPath))
+        {
+            return;
+        }
+
+        var activeLock = await VmLockManager.TryReadActiveLockAsync(vm.DirectoryPath, cancellationToken).ConfigureAwait(false);
+        if (activeLock is not null)
+        {
+            throw new InvalidOperationException(
+                $"VM is running; live session required for snapshot operations (locked by QEMU process PID {activeLock.ProcessId}). " +
+                "Refusing to run offline qemu-img snapshot commands against an in-use disk image.");
+        }
     }
 
     private static async Task SaveCatalogAsync(

@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Security;
 using System.Text;
 using WinQemu.Core.Configuration;
@@ -12,6 +13,8 @@ using WinQemu.Native.GuestDisplay;
 using WinQemu.Networking;
 using WinQemu.Qemu.Capabilities;
 using WinQemu.Qemu.CommandBuilder;
+using WinQemu.Qemu.QemuImg;
+using WinQemu.Qemu.Runtime;
 using WinQemu.Security;
 using WinQemu.Storage;
 using Xunit;
@@ -121,7 +124,11 @@ public sealed class CoreAndQemuUnitTests
         Assert.Contains("whpx,kernel-irqchip=off", spec.ArgumentList);
         Assert.Contains("q35,acpi=on,smm=on", spec.ArgumentList);
         Assert.Contains("driver=cfi.pflash01,property=secure,value=on", spec.ArgumentList);
-        Assert.Contains("127.0.0.1:15", spec.ArgumentList); // VNC display 15 (5915 - 5900)
+        Assert.Contains("127.0.0.1:15,password-secret=vncsecret", spec.ArgumentList); // VNC display 15 (5915 - 5900), password-protected
+        Assert.Contains(spec.ArgumentList, a => a.StartsWith("secret,id=vncsecret,file=", StringComparison.Ordinal));
+        Assert.False(string.IsNullOrWhiteSpace(spec.VncPassword));
+        Assert.False(string.IsNullOrWhiteSpace(spec.VncPasswordFilePath));
+        Assert.DoesNotContain(spec.ArgumentList, a => a.Contains(spec.VncPassword!, StringComparison.Ordinal));
         Assert.Contains("tcp:127.0.0.1:44100,server=on,wait=off", spec.ArgumentList);
         Assert.Contains("tpm-crb,tpmdev=tpm0", spec.ArgumentList);
 
@@ -731,6 +738,277 @@ public sealed class CoreAndQemuUnitTests
 
             await Assert.ThrowsAsync<SecurityException>(() =>
                 store.ImportPortablePackageAsync(qvmPath, importLib, allowExternalHostPathsAndRawArgs: false));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    // Issue #47(a): hostile .qvm import (Zip-Slip) must be rejected through the
+    // real zip-extraction loop, and must not write outside the target folder.
+    [Fact]
+    public async Task ImportPortablePackage_HostileZipSlipEntry_ThrowsAndWritesNothingOutsideTarget()
+    {
+        var rootDir = Path.Combine(Path.GetTempPath(), $"winqemu-hostile-{Guid.NewGuid():N}");
+        var libDir = Path.Combine(rootDir, "ImportedLib");
+        var qvmFile = Path.Combine(rootDir, "hostile.qvm");
+        Directory.CreateDirectory(rootDir);
+        try
+        {
+            using (var archive = ZipFile.Open(qvmFile, ZipArchiveMode.Create))
+            {
+                var entry = archive.CreateEntry("../evil.txt");
+                await using var entryStream = entry.Open();
+                var payload = Encoding.UTF8.GetBytes("evil");
+                await entryStream.WriteAsync(payload, 0, payload.Length);
+            }
+
+            var store = new VmConfigurationStore();
+            // The zip-slip guard itself must reject the entry (not some later,
+            // unrelated failure such as a missing vm.json).
+            await Assert.ThrowsAsync<System.Security.SecurityException>(() =>
+                store.ImportPortablePackageAsync(qvmFile, libDir));
+
+            Assert.False(File.Exists(Path.Combine(rootDir, "evil.txt")), "Zip-Slip wrote outside the import target.");
+            Assert.False(File.Exists(Path.Combine(libDir, "evil.txt")), "Traversal entry was extracted into the library root.");
+        }
+        finally
+        {
+            if (Directory.Exists(rootDir))
+            {
+                Directory.Delete(rootDir, recursive: true);
+            }
+        }
+    }
+
+    // Issue #47(b): the command builder must reject dangerous/invalid input
+    // instead of emitting it (accel override, duplicate singletons, commas in
+    // structured fields), normalize non-loopback hostfwd binds to loopback,
+    // and refuse an explicit WHPX request the binary cannot satisfy.
+    [Fact]
+    public void CommandBuilder_RejectsAccelOverrideDuplicateSingletonAndCommaInFormat()
+    {
+        var endpoints = new QemuRuntimeEndpoints(45100, 5930, null, null, null);
+
+        VirtualMachine FreshVm() => GuestPresetCatalog.CreateVmFromPreset(
+            GuestPresetCatalog.GetByIdOrDefault("ubuntu-desktop"), "Builder Validation VM", @"C:\VMs\BuilderValidation");
+
+        var accelOverrideVm = FreshVm();
+        accelOverrideVm.AdvancedQemuArgs.Add("-accel");
+        accelOverrideVm.AdvancedQemuArgs.Add("haxm");
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            accelOverrideVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+
+        var duplicateMemoryVm = FreshVm();
+        duplicateMemoryVm.AdvancedQemuArgs.Add("-m");
+        duplicateMemoryVm.AdvancedQemuArgs.Add("1024M");
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            duplicateMemoryVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+
+        var commaFormatVm = FreshVm();
+        commaFormatVm.Storage[0].Format = @"qcow2,file=C:\evil.raw";
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            commaFormatVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+    }
+
+    [Fact]
+    public void CommandBuilder_NormalizesWildcardAndLanHostBindAddressesToLoopback()
+    {
+        var endpoints = new QemuRuntimeEndpoints(45110, 5931, null, null, null);
+
+        foreach (var bindAddress in new[] { "0.0.0.0", "192.168.1.5" })
+        {
+            var vm = GuestPresetCatalog.CreateVmFromPreset(
+                GuestPresetCatalog.GetByIdOrDefault("ubuntu-desktop"), "HostFwd Bind VM", @"C:\VMs\HostFwdBind");
+            vm.Network[0].PortForwards.Add(new PortForwardRule
+            {
+                Name = "SSH",
+                Protocol = "tcp",
+                HostBindAddress = bindAddress,
+                HostPort = 2222,
+                GuestPort = 22,
+                Enabled = true
+            });
+
+            var spec = QemuCommandBuilder.Build(
+                vm, @"C:\qemu\qemu-system-x86_64.exe",
+                capabilities: null, isWhpxWorking: false, endpoints: endpoints);
+
+            Assert.Contains(spec.ArgumentList, a => a.Contains("hostfwd=tcp:127.0.0.1:2222-:22", StringComparison.Ordinal));
+            Assert.DoesNotContain(spec.ArgumentList, a => a.Contains(bindAddress, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void CommandBuilder_ExplicitWhpxWithoutCapableBinary_ThrowsInvalidOperation()
+    {
+        var vm = GuestPresetCatalog.CreateVmFromPreset(
+            GuestPresetCatalog.GetByIdOrDefault("ubuntu-desktop"), "Explicit WHPX VM", @"C:\VMs\ExplicitWhpx");
+        vm.Accelerator = VmAcceleratorMode.Whpx;
+
+        var tcgOnlyCaps = new QemuTargetCapabilities
+        {
+            Architecture = VmArchitecture.X86_64,
+            Accelerators = ["tcg"]
+        };
+
+        Assert.Throws<InvalidOperationException>(() => QemuCommandBuilder.Build(
+            vm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: tcgOnlyCaps, isWhpxWorking: false,
+            endpoints: new QemuRuntimeEndpoints(45120, 5932, null, null, null)));
+    }
+
+    // Issue #47(c): a schema-v1 fixture (nested v2-shaped sections, no
+    // developer/security defaults invented by the migrator for v0) must
+    // survive migration with its values preserved.
+    [Fact]
+    public void SchemaMigrator_MigratesV1ConfigPreservingFields()
+    {
+        const string v1Json = """
+            {
+              "schemaVersion": 1,
+              "identity": {
+                "id": "22222222-3333-4444-5555-666666666666",
+                "name": "V1 Ubuntu VM",
+                "description": "Created under schema v1"
+              },
+              "memory": { "memoryMiB": 8192, "enableBallooning": false },
+              "cpu": {
+                "vcpuCount": 4,
+                "sockets": 1,
+                "cores": 4,
+                "threads": 1,
+                "cpuModel": "max"
+              },
+              "security": {
+                "enableTpm2": true,
+                "tpmDeviceModel": "tpm-crb",
+                "enableSecureBoot": true
+              }
+            }
+            """;
+
+        var migrated = SchemaMigrator.MigrateJsonIfNeeded(v1Json);
+        var vm = System.Text.Json.JsonSerializer.Deserialize<VirtualMachine>(migrated, VmConfigurationStore.JsonOptions);
+
+        Assert.NotNull(vm);
+        Assert.Equal(VirtualMachine.CurrentSchemaVersion, vm!.SchemaVersion);
+        Assert.Equal("V1 Ubuntu VM", vm.Identity.Name);
+        Assert.Equal(8192, vm.Memory.MemoryMiB);
+        Assert.False(vm.Memory.EnableBallooning);
+        Assert.Equal(4, vm.Cpu.VcpuCount);
+        Assert.True(vm.Security.EnableTpm2);
+        Assert.True(vm.Security.EnableSecureBoot);
+        Assert.NotNull(vm.Developer);
+    }
+
+    // Issue #47(d): cloning a VM whose disk-media source file is missing must
+    // throw before any qemu-img invocation (the fake qemu-img path is never
+    // executed), instead of silently producing a clone without its disk.
+    [Fact]
+    public async Task CloneManager_MissingSourceDisk_ThrowsBeforeCallingQemuImg()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"winqemu-clone-missing-{Guid.NewGuid():N}");
+        try
+        {
+            var sourceDir = Path.Combine(tempRoot, "SourceVm");
+            var preset = GuestPresetCatalog.GetByIdOrDefault("ubuntu");
+            var sourceVm = GuestPresetCatalog.CreateVmFromPreset(preset, "Source Missing Disk", sourceDir);
+            sourceVm.Storage[0].Path = Path.Combine(sourceDir, "disks", "does-not-exist.qcow2");
+            Assert.False(File.Exists(sourceVm.Storage[0].Path));
+
+            var cloneManager = new CloneManager(new VmConfigurationStore());
+            var qemuImg = new QemuImgClient(@"C:\qemu\qemu-img.exe");
+
+            // Must be the missing-disk guard, not a downstream qemu-img error.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => cloneManager.CloneVmAsync(
+                sourceVm, "Clone Missing Disk", VmCloneKind.FullClone, Path.Combine(tempRoot, "Lib"), qemuImg));
+            var libraryDir = Path.Combine(tempRoot, "Lib");
+            Assert.True(
+                !Directory.Exists(libraryDir) || Directory.GetDirectories(libraryDir).Length == 0,
+                "A clone directory was left behind despite the missing-disk failure.");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    // Issue #47(g): AArch64 UEFI must pair a vars template even when Secure
+    // Boot is not requested.
+    [Fact]
+    public void FirmwarePair_Aarch64NonSecure_PairsVarsTemplate()
+    {
+        var files = new List<string>
+        {
+            @"C:\qemu\share\edk2-aarch64-code.fd",
+            @"C:\qemu\share\edk2-aarch64-vars.fd"
+        };
+
+        var (codePath, varsTemplatePath) = FirmwareManager.FindUefiFirmwarePair(
+            VmArchitecture.Aarch64, preferSecureBoot: false, files);
+
+        Assert.Equal(@"C:\qemu\share\edk2-aarch64-code.fd", codePath);
+        Assert.NotNull(varsTemplatePath);
+        Assert.Equal(@"C:\qemu\share\edk2-aarch64-vars.fd", varsTemplatePath);
+    }
+
+    // Issue #47(g): requesting Secure Boot when only plain (non-secure)
+    // firmware exists must throw instead of silently falling back.
+    [Fact]
+    public void FirmwareResolution_SecureBootRequestedButOnlyPlainFirmware_Throws()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"winqemu-fw-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var plainCode = Path.Combine(tempRoot, "edk2-x86_64-code.fd");
+            var plainVars = Path.Combine(tempRoot, "edk2-i386-vars.fd");
+            File.WriteAllBytes(plainCode, []);
+            File.WriteAllBytes(plainVars, []);
+
+            var runtimeWithPlainOnly = new QemuRuntimeInfo(
+                IsAvailable: true,
+                DirectoryPath: tempRoot,
+                VersionString: "fake",
+                QemuSystemX86_64Path: null,
+                QemuImgPath: null,
+                TargetBinaries: new Dictionary<VmArchitecture, string>(),
+                FirmwareFiles: [plainCode, plainVars],
+                HealthSummary: "fake runtime");
+
+            var vmDir = Path.Combine(tempRoot, "SecureVm");
+            var vm = GuestPresetCatalog.CreateVmFromPreset(
+                GuestPresetCatalog.GetByIdOrDefault("windows-11"), "Secure VM", vmDir);
+            vm.Firmware.FirmwareType = VmFirmwareType.Uefi;
+            vm.Firmware.EnableSecureBoot = true;
+            vm.Security.EnableSecureBoot = true;
+
+            Assert.Throws<InvalidOperationException>(() =>
+                FirmwareManager.PrepareFirmwareForVm(vm, runtimeWithPlainOnly));
+
+            // UEFI requested but no firmware code discovered at all must also throw.
+            var runtimeWithNothing = new QemuRuntimeInfo(
+                IsAvailable: true,
+                DirectoryPath: tempRoot,
+                VersionString: "fake",
+                QemuSystemX86_64Path: null,
+                QemuImgPath: null,
+                TargetBinaries: new Dictionary<VmArchitecture, string>(),
+                FirmwareFiles: [],
+                HealthSummary: "fake runtime");
+            Assert.Throws<InvalidOperationException>(() =>
+                FirmwareManager.PrepareFirmwareForVm(vm, runtimeWithNothing));
         }
         finally
         {
