@@ -658,7 +658,8 @@ public sealed class MainViewModel : IAsyncDisposable
     /// spanning all supported architectures (x86_64, i386, aarch64, riscv64, ppc64).
     /// </summary>
     public async Task<IReadOnlyList<VmCardItem>> ProvisionMultiArchShowcaseVmsAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? allowRebuildForStartingVmId = null)
     {
         var specs = new (string Name, string PresetId, VmArchitecture Arch, string BannerTitle, string Subtitle, string KernelInfo, string Prompt, byte ColorAttr, bool UseUefi)[]
         {
@@ -768,9 +769,13 @@ public sealed class MainViewModel : IAsyncDisposable
         foreach (var item in specs)
         {
             var showcaseDisplayName = $"Synthetic demo - {item.Name}";
+            // A legacy (unprefixed) name only identifies a demo when it also
+            // carries the showcase tag -- a real user VM with the same name must
+            // never be renamed into a synthetic demo.
             var existing = AllVms.FirstOrDefault(v =>
-                string.Equals(v.Name, item.Name, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(v.Name, showcaseDisplayName, StringComparison.OrdinalIgnoreCase));
+                string.Equals(v.Name, showcaseDisplayName, StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(v.Name, item.Name, StringComparison.OrdinalIgnoreCase) &&
+                 v.Vm.Identity.Tags.Contains("showcase-boot-test", StringComparer.OrdinalIgnoreCase)));
             var hypervisorDescription = GetShowcaseHypervisorDescription(item.Arch);
 
             if (existing is not null)
@@ -795,7 +800,11 @@ public sealed class MainViewModel : IAsyncDisposable
                     }
                 }
 
-                if (!existing.IsRunningOrPaused &&
+                // The card owned by the current start is allowed through even
+                // though it was just marked Starting: its boot media must be
+                // rebuilt before its QEMU process exists.
+                if ((!existing.IsRunningOrPaused ||
+                     string.Equals(existing.Id, allowRebuildForStartingVmId, StringComparison.OrdinalIgnoreCase)) &&
                     !string.IsNullOrWhiteSpace(existing.Vm.DirectoryPath))
                 {
                     var existingIsoPath = Path.Combine(existing.Vm.DirectoryPath, VmDirectoryLayout.DisksSubdir, "boot-media.iso");
@@ -1068,7 +1077,7 @@ public sealed class MainViewModel : IAsyncDisposable
                     if (isoBytes.AsSpan().IndexOf("INTERACTIVE CONSOLE READY"u8) < 0)
                     {
                         var previousSelected = SelectedVm;
-                        await ProvisionMultiArchShowcaseVmsAsync(cancellationToken);
+                        await ProvisionMultiArchShowcaseVmsAsync(cancellationToken, allowRebuildForStartingVmId: card.Id);
                         if (previousSelected is not null && AllVms.Contains(previousSelected))
                         {
                             SelectedVm = previousSelected;
@@ -1123,7 +1132,9 @@ public sealed class MainViewModel : IAsyncDisposable
         {
             spec = BuildLaunchSpecForVm(card.Vm, endpoints);
         }
-        catch (InvalidOperationException ex) when (card.Vm.Accelerator == VmAcceleratorMode.Whpx)
+        catch (InvalidOperationException ex) when (
+            card.Vm.Accelerator == VmAcceleratorMode.Whpx &&
+            ex.Message.Contains("WHPX requested but unavailable", StringComparison.OrdinalIgnoreCase))
         {
             // Explicit WHPX request that cannot be honoured: fail loudly rather
             // than silently downgrading to TCG (issue #24 / Rule 1).

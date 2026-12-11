@@ -517,8 +517,10 @@ public static class QemuCommandBuilder
             var valueEnd = arg.IndexOf(',', valueStart);
             var value = valueEnd < 0 ? arg[valueStart..] : arg[valueStart..valueEnd];
 
+            // An omitted protocol ("hostfwd=::2222-:22") starts with ':' --
+            // treat index 0 as "empty protocol, parse the host".
             var protoColon = value.IndexOf(':');
-            if (protoColon > 0)
+            if (protoColon >= 0)
             {
                 var afterProto = value[(protoColon + 1)..];
                 string host;
@@ -1269,7 +1271,9 @@ public static class QemuCommandBuilder
                     $"Advanced QEMU argument '{token}' sets -accel, which conflicts with the structured Accelerator setting; configure acceleration in the VM settings instead of raw arguments.");
             }
 
-            foreach (var singleton in new[] { "m", "machine", "bios", "kernel", "smp", "display", "vnc", "qmp", "chardev", "object", "gdb" })
+            // -chardev and -object are repeatable (the builder emits several
+            // itself); their ids are checked against structured ids below.
+            foreach (var singleton in new[] { "m", "machine", "bios", "kernel", "smp", "display", "vnc", "qmp", "gdb" })
             {
                 if (IsAdvancedOptionToken(token, singleton))
                 {

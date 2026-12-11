@@ -138,10 +138,10 @@ public sealed partial class LogRotator : IDisposable
         }
 
         result = AuthSchemeRegex().Replace(result, "$1 [REDACTED]");
-        result = PasswordRegex().Replace(result, match =>
-            match.Value.Contains("[REDACTED]", StringComparison.Ordinal)
-                ? match.Value
-                : $"{match.Groups[1].Value}=[REDACTED]");
+        // Always replace the complete captured value: a value that merely
+        // *contains* the marker (password="[REDACTED]actual-secret") is still
+        // a secret and must not be preserved.
+        result = PasswordRegex().Replace(result, "$1=[REDACTED]");
         result = TokenRegex().Replace(result, "$1=[REDACTED]");
         return result;
     }

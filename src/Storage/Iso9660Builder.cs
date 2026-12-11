@@ -69,7 +69,7 @@ public static class Iso9660Builder
             cleanedNames.Add(clean);
 
             var isoIdBytes = Encoding.ASCII.GetBytes(FormatIsoFileName(clean));
-            var systemUse = BuildNmSystemUse(Encoding.UTF8.GetBytes(clean));
+            byte[] systemUse = [.. BuildPxSystemUse(isDirectory: false), .. BuildNmSystemUse(Encoding.UTF8.GetBytes(clean))];
             var primaryRecLen = DirectoryRecordLength(isoIdBytes.Length, systemUse.Length);
             if (primaryRecLen > MaxDirectoryRecordLength)
             {
@@ -83,6 +83,15 @@ public static class Iso9660Builder
             primaryRecordLengths.Add(primaryRecLen);
 
             var jolietIdBytes = Encoding.BigEndianUnicode.GetBytes(clean);
+            // ECMA-119 Joliet file identifier limit is 128 bytes (64 UCS-2
+            // characters) -- separate from the directory-record limit.
+            if (jolietIdBytes.Length > 128)
+            {
+                throw new ArgumentException(
+                    $"File name '{clean}' is {jolietIdBytes.Length} bytes as a Joliet identifier, exceeding the 128-byte identifier limit.",
+                    nameof(files));
+            }
+
             var jolietRecLen = DirectoryRecordLength(jolietIdBytes.Length, 0);
             if (jolietRecLen > MaxDirectoryRecordLength)
             {
@@ -99,15 +108,19 @@ public static class Iso9660Builder
         // extensions-reference entry identifying RRIP_1991A; strict Rock
         // Ridge readers (pycdlib, libarchive) only honour NM entries when
         // both are present.
+        // RRIP requires a PX (POSIX attributes) entry in every record once
+        // Rock Ridge is advertised; SP/ER on the root identify the extension.
+        var rootPx = BuildPxSystemUse(isDirectory: true);
         byte[] rootSystemUse =
         [
+            .. rootPx,
             (byte)'S', (byte)'P', 7, 1, 0xBE, 0xEF, 0x00,
             (byte)'E', (byte)'R', 18, 1, 10, 0, 0, 1,
             (byte)'R', (byte)'R', (byte)'I', (byte)'P', (byte)'_',
             (byte)'1', (byte)'9', (byte)'9', (byte)'1', (byte)'A'
         ];
         var primaryDotRecordLength = DirectoryRecordLength(1, rootSystemUse.Length);
-        var dotRecordLength = DirectoryRecordLength(1, 0);
+        var dotRecordLength = DirectoryRecordLength(1, rootPx.Length);
 
         var primaryDirBytes = ComputeDirectoryBytes(
             [primaryDotRecordLength, dotRecordLength, .. primaryRecordLengths]);
@@ -167,13 +180,14 @@ public static class Iso9660Builder
         var totalSectors = nextFreeSector;
         var image = new byte[totalSectors * SectorSize];
 
-        // 1. Write Primary Root Directory Extent
+        // 1. Write Primary Root Directory Extent. Records must be ordered by
+        // identifier (ECMA-119 9.3); order of file extents is independent.
         var primarySpecs = new List<DirectoryRecordSpec>
         {
             new([0x00], rootDirSector, primaryDirSectors * SectorSize, true, rootSystemUse),
-            new([0x01], rootDirSector, primaryDirSectors * SectorSize, true, [])
+            new([0x01], rootDirSector, primaryDirSectors * SectorSize, true, rootPx)
         };
-        for (var i = 0; i < files.Count; i++)
+        foreach (var i in Enumerable.Range(0, files.Count).OrderBy(i => primaryIds[i], ByteArrayComparer.Instance))
         {
             primarySpecs.Add(new DirectoryRecordSpec(
                 primaryIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, primarySystemUse[i]));
@@ -189,7 +203,9 @@ public static class Iso9660Builder
             new([0x00], jolietRootDirSector, jolietDirSectors * SectorSize, true, []),
             new([0x01], jolietRootDirSector, jolietDirSectors * SectorSize, true, [])
         };
-        for (var i = 0; i < files.Count; i++)
+        // Joliet directory records are likewise ordered by identifier: a
+        // cloud-init seed passing user-data before meta-data was out of order.
+        foreach (var i in Enumerable.Range(0, files.Count).OrderBy(i => jolietIds[i], ByteArrayComparer.Instance))
         {
             jolietSpecs.Add(new DirectoryRecordSpec(
                 jolietIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, []));
@@ -225,6 +241,8 @@ public static class Iso9660Builder
         WritePaddedAscii(pvd.Slice(318, 128), "WINQEMU FRONTEND");
         WriteDecDateTime(pvd.Slice(813, 17));
         WriteDecDateTime(pvd.Slice(830, 17));
+        WriteUnspecifiedDecDateTime(pvd.Slice(847, 17)); // Expiration: none
+        WriteUnspecifiedDecDateTime(pvd.Slice(864, 17)); // Effective: immediately
         pvd[881] = 0x01; // File Structure Version
 
         // 5. Write Joliet Supplementary Volume Descriptor
@@ -338,6 +356,42 @@ public static class Iso9660Builder
         return result.ToArray();
     }
 
+    // SUSP PX entry (RRIP 4.1.1): POSIX mode, link count, uid, gid, serial, each
+    // stored both-endian as 8 bytes. Total entry length is 36.
+    private static byte[] BuildPxSystemUse(bool isDirectory)
+    {
+        var entry = new byte[36];
+        entry[0] = (byte)'P';
+        entry[1] = (byte)'X';
+        entry[2] = 36;
+        entry[3] = 1;
+        var span = entry.AsSpan(4);
+        WriteBothEndianUInt32(span[..8], isDirectory ? 0x41EDu : 0x81A4u); // 040755 / 0100644
+        WriteBothEndianUInt32(span.Slice(8, 8), isDirectory ? 2u : 1u);     // nlink
+        WriteBothEndianUInt32(span.Slice(16, 8), 0);                        // uid
+        WriteBothEndianUInt32(span.Slice(24, 8), 0);                        // gid
+        return entry;
+    }
+
+    private static void WriteBothEndianUInt32(Span<byte> target, uint value)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(target[..4], value);
+        BinaryPrimitives.WriteUInt32BigEndian(target.Slice(4, 4), value);
+    }
+
+    private sealed class ByteArrayComparer : IComparer<byte[]>
+    {
+        public static readonly ByteArrayComparer Instance = new();
+
+        public int Compare(byte[]? x, byte[]? y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x is null) return -1;
+            if (y is null) return 1;
+            return x.AsSpan().SequenceCompareTo(y.AsSpan());
+        }
+    }
+
     private static int WriteDirectoryExtent(Span<byte> extent, IReadOnlyList<DirectoryRecordSpec> records)
     {
         var cursor = 0;
@@ -438,6 +492,8 @@ public static class Iso9660Builder
         WritePaddedUcs2(svd.Slice(318, 128), "WINQEMU FRONTEND");
         WriteDecDateTime(svd.Slice(813, 17));
         WriteDecDateTime(svd.Slice(830, 17));
+        WriteUnspecifiedDecDateTime(svd.Slice(847, 17)); // Expiration: none
+        WriteUnspecifiedDecDateTime(svd.Slice(864, 17)); // Effective: immediately
         svd[881] = 0x01; // File Structure Version
     }
 
@@ -503,6 +559,14 @@ public static class Iso9660Builder
     {
         var str = DateTime.UtcNow.ToString("yyyyMMddHHmmss00");
         Encoding.ASCII.GetBytes(str).CopyTo(target[..16]);
+        target[16] = 0;
+    }
+
+    // ECMA-119: an unspecified volume date is sixteen ASCII '0' characters
+    // followed by a zero GMT offset byte -- not binary zeroes.
+    private static void WriteUnspecifiedDecDateTime(Span<byte> target)
+    {
+        target[..17].Fill((byte)'0');
         target[16] = 0;
     }
 }

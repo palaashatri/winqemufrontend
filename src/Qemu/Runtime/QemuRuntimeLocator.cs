@@ -172,10 +172,14 @@ public sealed class QemuRuntimeLocator
                 try { proc.WaitForExit(1000); } catch { }
             }
 
+            // Bound the drains too: a helper process can keep the pipes open
+            // after the parent exits, and this runs during app initialization.
             string stdout;
-            try { stdout = stdoutTask.GetAwaiter().GetResult(); }
+            try { stdout = stdoutTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
             catch { stdout = string.Empty; }
-            try { _ = stderrTask.GetAwaiter().GetResult(); } catch { }
+            try { _ = stderrTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
+            catch { }
+            finally { try { proc.StandardOutput.Close(); } catch { } try { proc.StandardError.Close(); } catch { } }
 
             var firstLine = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(firstLine))

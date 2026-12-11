@@ -326,18 +326,37 @@ public sealed class QemuRuntimeInstaller
 
         var listing = await stdoutTask.ConfigureAwait(false);
         var errors = await stderrTask.ConfigureAwait(false);
-        if (proc.ExitCode != 0 && string.IsNullOrWhiteSpace(listing))
+        // A nonzero exit means the listing is not trustworthy even if stdout
+        // contains partial text.
+        if (proc.ExitCode != 0)
         {
             throw new InvalidOperationException($"Failed to list QEMU runtime archive (exit code {proc.ExitCode}): {errors}");
         }
 
+        // 7-Zip prints an archive-level metadata block (including the archive's
+        // own absolute Path) before the per-member records, separated by a
+        // dashed line. Only member records may be validated as entry paths.
+        var inMemberSection = false;
+        var memberCount = 0;
         foreach (var rawLine in listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             var line = rawLine.Trim();
+            if (!inMemberSection)
+            {
+                if (line.StartsWith("----------", StringComparison.Ordinal))
+                {
+                    inMemberSection = true;
+                }
+
+                continue;
+            }
+
             if (!line.StartsWith("Path = ", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
+
+            memberCount++;
 
             var entry = line["Path = ".Length..].Trim();
             if (string.IsNullOrWhiteSpace(entry))
@@ -357,6 +376,12 @@ public sealed class QemuRuntimeInstaller
                 throw new InvalidDataException(
                     $"QEMU runtime archive entry '{entry}' is absolute or escapes the extraction directory; refusing to extract.");
             }
+        }
+
+        if (!inMemberSection || memberCount == 0)
+        {
+            throw new InvalidDataException(
+                "7-Zip listing did not contain the expected member records; refusing to extract an unverified archive.");
         }
     }
 

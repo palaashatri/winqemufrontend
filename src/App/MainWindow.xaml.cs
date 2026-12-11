@@ -44,6 +44,7 @@ public sealed partial class MainWindow : Window
     private byte[]? _embeddedPresentBuffer;
     private FramebufferUpdateEventArgs? _pendingEmbeddedFrame;
     private int _embeddedPresentQueued;
+    private int _embeddedFrameDropped;
     private int _embeddedVncReconnectAttempts;
     private int _embeddedVncReconnectInProgress;
     private bool _embeddedVncDisconnected;
@@ -59,6 +60,7 @@ public sealed partial class MainWindow : Window
     private bool _allowCloseConfirmed;
     private bool _suppressConsoleSelectorAttach;
     private bool _inputReleasedByHostKey;
+    private bool _altGrHeld;
     private bool _isIsoDownloadInProgress;
 
     private static HttpClient CreateIsoDownloadHttpClient()
@@ -116,6 +118,9 @@ public sealed partial class MainWindow : Window
     {
         _metricsTimer?.Stop();
         _attachCts?.Cancel();
+        // Cancelling the attach token does not stop an established receive loop;
+        // dispose the embedded display client explicitly.
+        try { await DetachEmbeddedVncClientAsync(_embeddedVncClient); } catch { }
         try
         {
             await _viewModel.DisposeAsync();
@@ -818,15 +823,22 @@ public sealed partial class MainWindow : Window
         var session = _activeConsoleSession;
         if (session is null)
         {
+            // Do not leave the previous VM's output visible.
+            if (SerialConsoleOutputText.Text.Length > 0)
+            {
+                SerialConsoleOutputText.Text = string.Empty;
+            }
+
             return;
         }
 
+        // Connection state is rendered independently of history: a disconnect
+        // after output must not look connected just because history exists.
         var history = session.GetSerialConsoleHistory();
-        var desired = !string.IsNullOrWhiteSpace(history)
-            ? history
-            : session.IsSerialConnected
-                ? $"[Connected to serial console for {session.Vm.Identity.Name}]\n"
-                : $"[Serial console not connected for {session.Vm.Identity.Name}; input cannot be sent until it connects]\n";
+        var stateLine = session.IsSerialConnected
+            ? $"[Connected to serial console for {session.Vm.Identity.Name}]\n"
+            : $"[Serial console not connected for {session.Vm.Identity.Name}; input cannot be sent until it connects]\n";
+        var desired = history.Length > 0 ? stateLine + history : stateLine;
         if (!string.Equals(SerialConsoleOutputText.Text, desired, StringComparison.Ordinal))
         {
             SerialConsoleOutputText.Text = desired;
@@ -952,7 +964,13 @@ public sealed partial class MainWindow : Window
     private void OnEmbeddedVncFrameUpdated(object? sender, FramebufferUpdateEventArgs e)
     {
         Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
-        Interlocked.Exchange(ref _pendingEmbeddedFrame, e);
+        if (Interlocked.Exchange(ref _pendingEmbeddedFrame, e) is not null)
+        {
+            // A coalesced-away frame's dirty rectangles never reach the
+            // presenter; force a full copy of the next (complete) snapshot.
+            Interlocked.Exchange(ref _embeddedFrameDropped, 1);
+        }
+
         if (Interlocked.Exchange(ref _embeddedPresentQueued, 1) == 1)
         {
             return;
@@ -1013,7 +1031,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (_embeddedPresentBuffer is null || _embeddedPresentBuffer.Length < requiredBytes)
+        var frameDropped = Interlocked.Exchange(ref _embeddedFrameDropped, 0) == 1;
+        if (_embeddedPresentBuffer is null || _embeddedPresentBuffer.Length < requiredBytes || frameDropped)
         {
             _embeddedPresentBuffer = new byte[requiredBytes];
             e.BgraPixels.CopyTo(_embeddedPresentBuffer, 0);
@@ -1079,6 +1098,11 @@ public sealed partial class MainWindow : Window
 
         try
         {
+            // Detach the original client exactly once: doing it inside the retry
+            // loop disposes it again on the second attempt (its token source is
+            // already disposed), aborting the remaining attempts.
+            await DetachEmbeddedVncClientAsync(disconnectedClient);
+
             while (true)
             {
                 var attempt = Interlocked.Increment(ref _embeddedVncReconnectAttempts);
@@ -1111,7 +1135,6 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
-                await DetachEmbeddedVncClientAsync(disconnectedClient);
                 var replacement = new RfbVncClient();
                 try
                 {
@@ -1199,8 +1222,12 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            _lastSentEmbeddedClipboardText = text;
-            await client.SendClipboardTextAsync(text);
+            // Only remember text the client confirms it wrote; otherwise the
+            // same text would be skipped after a reconnect.
+            if (await client.SendClipboardTextAsync(text))
+            {
+                _lastSentEmbeddedClipboardText = text;
+            }
         }
         catch
         {
@@ -1398,7 +1425,13 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            // ForceStop refuses to release the session when QEMU survived; do
+            // not overwrite that failure with a "Powered Off" success path.
             GlobalStatusText.Text = $"Force stop of '{card.Name}' failed: {ex.Message} (state: {session.StateMachine.State})";
+            card.State = session.StateMachine.State;
+            UpdateConsoleToolbarForSelectedVm(card);
+            RefreshTopStatusBanners();
+            return;
         }
 
         await DetachEmbeddedVncClientAsync(_embeddedVncClient);
@@ -1578,12 +1611,15 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            var sent = await _activeConsoleSession.SendSerialInputAsync(SerialInputBox.Text + "\n");
-            if (sent)
+            var draft = SerialInputBox.Text;
+            var sent = await _activeConsoleSession.SendSerialInputAsync(draft + "\n");
+            if (sent && string.Equals(SerialInputBox.Text, draft, StringComparison.Ordinal))
             {
+                // Only clear what was actually submitted; the user may have
+                // typed a newer draft while the write was pending.
                 SerialInputBox.Text = string.Empty;
             }
-            else
+            else if (!sent)
             {
                 GlobalStatusText.Text = "Serial input was not sent: the serial console is not connected. Your text was kept in the input box.";
             }
@@ -1645,8 +1681,16 @@ public sealed partial class MainWindow : Window
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
         // AltGr is reported as Ctrl+Alt; it is a text-input modifier (the guest
-        // needs it for @, €, { ...), not the host-key chord.
-        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !IsAltGrChord(e))
+        // needs it for @, €, { ...), not the host-key chord. Track it across
+        // events: the *character* key pressed while AltGr is held is not
+        // itself an AltGr modifier event.
+        var isAltGrEvent = IsAltGrChord(e);
+        if (isAltGrEvent)
+        {
+            _altGrHeld = isDown;
+        }
+
+        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !isAltGrEvent && !_altGrHeld)
         {
             e.Handled = true;
             _inputReleasedByHostKey = true;
@@ -1986,6 +2030,14 @@ public sealed partial class MainWindow : Window
             scalingMode);
         if (mapped is null)
         {
+            // Release over a letterbox bar: the guest must still learn which
+            // button was released, at the last valid coordinate.
+            if (mask != 0)
+            {
+                try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, mask); }
+                catch { }
+            }
+
             return;
         }
 
@@ -3498,11 +3550,21 @@ public sealed partial class MainWindow : Window
 
         if (policy == RunningVmClosePolicy.ForceStop)
         {
+            var allStopped = true;
             foreach (var s in runningSessions)
             {
                 try { await s.ForceStopAsync(); }
-                catch (Exception ex) { Debug.WriteLine($"Force stop during close failed: {ex.Message}"); }
+                catch (Exception ex) { allStopped = false; Debug.WriteLine($"Force stop during close failed: {ex.Message}"); }
             }
+
+            if (!allStopped)
+            {
+                // A surviving QEMU must not be released by the Closed-handler
+                // disposal; keep the window open so the user can retry.
+                GlobalStatusText.Text = "Some virtual machines could not be stopped; the window was left open. Retry, or close with 'Keep Running'.";
+                return;
+            }
+
             _allowCloseConfirmed = true;
             Close();
             return;
@@ -3523,6 +3585,12 @@ public sealed partial class MainWindow : Window
         if (result == ContentDialogResult.Primary)
         {
             await GracefullyStopRunningSessionsWithTimeoutAsync(runningSessions, TimeSpan.FromSeconds(8));
+            if (runningSessions.Any(s => s.StateMachine.IsActiveProcessState))
+            {
+                GlobalStatusText.Text = "Some virtual machines did not stop; the window was left open. Retry, or close with 'Keep Running'.";
+                return;
+            }
+
             _allowCloseConfirmed = true;
             Close();
         }

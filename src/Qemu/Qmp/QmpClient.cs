@@ -125,10 +125,20 @@ public sealed class QmpClient : IAsyncDisposable
         var timeout = connectTimeout ?? TimeSpan.FromSeconds(5);
 
         var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        // One deadline for connect + greeting + negotiation: the TCP path
+        // applies its timeout the same way, and a caller without a token
+        // (the default UI start) would otherwise hang on a silent server.
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
         try
         {
-            await pipe.ConnectAsync((int)timeout.TotalMilliseconds, cancellationToken).ConfigureAwait(false);
-            await AttachStreamAndNegotiateAsync(pipe, cancellationToken).ConfigureAwait(false);
+            await pipe.ConnectAsync((int)timeout.TotalMilliseconds, timeoutCts.Token).ConfigureAwait(false);
+            await AttachStreamAndNegotiateAsync(pipe, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw new TimeoutException($"Timed out starting QMP over named pipe '{pipeName}' after {timeout}.");
         }
         catch
         {
@@ -201,6 +211,13 @@ public sealed class QmpClient : IAsyncDisposable
             // 2. Negotiate capabilities
             await ExecuteAsync("qmp_capabilities", arguments: null, timeout: TimeSpan.FromSeconds(5), cancellationToken)
                 .ConfigureAwait(false);
+            if (Volatile.Read(ref _connectedGeneration) != generation)
+            {
+                // The read loop already observed EOF and cleared the connection;
+                // reporting success here would hand out a dead client.
+                throw new InvalidOperationException("QMP server closed the connection during capability negotiation.");
+            }
+
             Volatile.Write(ref _negotiatedGeneration, generation);
         }
         catch

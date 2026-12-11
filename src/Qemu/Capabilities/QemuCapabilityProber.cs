@@ -320,6 +320,11 @@ public sealed class QemuCapabilityProber
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
             try { await proc.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            // A timed-out probe is a failure, not "no capabilities": returning
+            // an empty list here would be cached and make the strict device
+            // checks silently omit TPM/guest-agent/audio devices.
+            throw new TimeoutException(
+                $"QEMU capability probe '{string.Join(' ', args)}' timed out after 5 seconds.");
         }
 
         string stdout;

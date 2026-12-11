@@ -282,6 +282,8 @@ public sealed class UiLayoutTests
                 $"WinQemu.App.exe exited early ({exitInfo}) during launch smoke test.");
             Assert.True(hasWindow,
                 "WinQemu.App.exe stayed alive but never created a top-level window within 15s.");
+            Assert.True(process.Responding,
+                "WinQemu.App.exe created a window but is not responding (UI thread blocked or hung).");
         }
         finally
         {

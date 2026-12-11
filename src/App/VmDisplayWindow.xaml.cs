@@ -29,14 +29,17 @@ public sealed partial class VmDisplayWindow : Window
     private byte[]? _presentBuffer;
     private FramebufferUpdateEventArgs? _pendingFrame;
     private int _presentQueued;
+    private int _frameDropped;
     private int _connectInProgress;
     private bool _isFullscreen;
     private bool _windowClosed;
+    private readonly CancellationTokenSource _windowLifetimeCts = new();
     private bool _vncDisconnected;
     private byte _pointerButtonMask;
     private int _lastGuestX;
     private int _lastGuestY;
     private bool _inputReleasedByHostKey;
+    private bool _altGrHeld;
     private string? _lastSentClipboardText;
 
     public VmDisplayWindow(VmCardItem card, ManagedVmSession session)
@@ -135,6 +138,7 @@ public sealed partial class VmDisplayWindow : Window
             });
             await _vncClient.ConnectLocalhostAsync(
                 _session.LaunchSpec.Endpoints.VncPort.Value,
+                cancellationToken: _windowLifetimeCts.Token,
                 password: _session.VncPassword);
             DispatcherQueue.TryEnqueue(() =>
             {
@@ -250,8 +254,12 @@ public sealed partial class VmDisplayWindow : Window
                 return;
             }
 
-            _lastSentClipboardText = text;
-            await _vncClient.SendClipboardTextAsync(text);
+            // Only remember text the client confirms it wrote; otherwise the
+            // same text would be skipped after a reconnect.
+            if (await _vncClient.SendClipboardTextAsync(text))
+            {
+                _lastSentClipboardText = text;
+            }
         }
         catch (Exception ex)
         {
@@ -268,7 +276,14 @@ public sealed partial class VmDisplayWindow : Window
     // than the dispatcher drains; only the newest pending frame is kept.
     private void OnVncFrameUpdated(object? sender, FramebufferUpdateEventArgs e)
     {
-        Interlocked.Exchange(ref _pendingFrame, e);
+        if (Interlocked.Exchange(ref _pendingFrame, e) is not null)
+        {
+            // A frame was coalesced away: its dirty rectangles never reach the
+            // presenter, so the next present must copy the full snapshot
+            // (which already contains both updates).
+            Interlocked.Exchange(ref _frameDropped, 1);
+        }
+
         if (Interlocked.Exchange(ref _presentQueued, 1) == 1)
         {
             return;
@@ -333,7 +348,8 @@ public sealed partial class VmDisplayWindow : Window
         // Issue #45: the client carries dirty rectangles, so present through
         // the presenter into a persistent buffer instead of a full copy when
         // only part of the frame changed.
-        if (_presentBuffer is null || _presentBuffer.Length < requiredBytes)
+        var frameDropped = Interlocked.Exchange(ref _frameDropped, 0) == 1;
+        if (_presentBuffer is null || _presentBuffer.Length < requiredBytes || frameDropped)
         {
             _presentBuffer = new byte[requiredBytes];
             e.BgraPixels.CopyTo(_presentBuffer, 0);
@@ -353,9 +369,14 @@ public sealed partial class VmDisplayWindow : Window
         stream.Position = 0;
         stream.Write(_presentBuffer, 0, (int)requiredBytes);
         _bitmap.Invalidate();
-        _vncDisconnected = false;
-        OverlayStatusText.Visibility = Visibility.Collapsed;
-        ReconnectButton.Visibility = Visibility.Collapsed;
+        if (_vncClient.IsConnected)
+        {
+            // A frame queued before the disconnect must not dismiss the
+            // reconnect controls of a dead connection.
+            _vncDisconnected = false;
+            OverlayStatusText.Visibility = Visibility.Collapsed;
+            ReconnectButton.Visibility = Visibility.Collapsed;
+        }
 
         var metrics = _session.SampleHostMetrics();
         MetricsFooterText.Text = $"{e.Width}x{e.Height} - Frame #{_vncClient.FramesReceived} - Host CPU {metrics.HostCpuUsagePercent:0.0}% - Working Set {metrics.HostWorkingSetBytes / (1024 * 1024)} MiB";
@@ -474,8 +495,16 @@ public sealed partial class VmDisplayWindow : Window
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
         // AltGr is reported as Ctrl+Alt; forward it to the guest instead of
-        // treating it as the host-key chord.
-        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !IsAltGrChord(e))
+        // treating it as the host-key chord. Track it across events because a
+        // character key pressed while AltGr is held is not itself an AltGr
+        // modifier event.
+        var isAltGrEvent = IsAltGrChord(e);
+        if (isAltGrEvent)
+        {
+            _altGrHeld = isDown;
+        }
+
+        if (ctrlPressed && menuPressed && e.Key != VirtualKey.Delete && !isAltGrEvent && !_altGrHeld)
         {
             e.Handled = true;
             _inputReleasedByHostKey = true;
@@ -704,6 +733,14 @@ public sealed partial class VmDisplayWindow : Window
             VmDisplayScalingMode.FitAspectRatio);
         if (mapped is null)
         {
+            // Release over a letterbox bar: forward the remaining mask at the
+            // last valid coordinate so the guest sees the button release.
+            if (mask != 0)
+            {
+                try { await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, mask); }
+                catch (Exception ex) { ReportActionFailure("Send pointer release", ex); }
+            }
+
             return;
         }
 
@@ -728,9 +765,19 @@ public sealed partial class VmDisplayWindow : Window
     private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _windowClosed = true;
+        // Stop an in-progress reconnect before disposing the client, so it
+        // cannot open another socket after disposal.
+        try { await _windowLifetimeCts.CancelAsync(); } catch { }
+        var settleDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        while (Volatile.Read(ref _connectInProgress) == 1 && DateTimeOffset.UtcNow < settleDeadline)
+        {
+            await Task.Delay(25);
+        }
+
         _vncClient.FrameUpdated -= OnVncFrameUpdated;
         _vncClient.Disconnected -= OnVncDisconnected;
         _vncClient.ServerClipboardReceived -= OnServerClipboardReceived;
         await _vncClient.DisposeAsync();
+        _windowLifetimeCts.Dispose();
     }
 }

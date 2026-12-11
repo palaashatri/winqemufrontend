@@ -109,6 +109,9 @@ dotnet build WinQemu.sln
 
 # Run all automated test suites (Unit, FakeQmp, QemuIntegration, UI layout + launch smoke)
 # CI runs the same solution through scripts/test-all.ps1
+# Real-QEMU tests are skipped when QEMU is unavailable: install QEMU
+# (qemu-system-x86_64.exe + qemu-img.exe) in a discoverable directory first;
+# WHPX tests also need a working WHPX host. LaunchSmoke needs an interactive desktop.
 dotnet test WinQemu.sln
 
 # Launch the WinUI 3 application
@@ -126,7 +129,7 @@ dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=AR
 
 ### Prebuilt CI & Nightly Binaries (GitHub Actions & GitLab CI)
 
-- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Pushes and PRs build and test on `windows-latest` (including the real-QEMU integration suite; QEMU is installed in CI). Release binaries are published only for scheduled nightly runs (`02:00 UTC`), tags, and pushes to `main`: those runs publish `WinQemu-win-x64.zip` and `WinQemu-win-arm64.zip` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days), smoke-launch the published exe, and then generate `SHA256SUMS.txt` and a package inventory in a separate `checksums` job from the downloaded artifact. Each ZIP contains the self-contained publish folder (`WinQemu.App.exe` plus its runtime files), `README.md`, and `THIRD_PARTY_NOTICES.md`. Packaging is currently **unpackaged self-contained executables via CI artifacts — no MSIX is produced yet**, and artifacts are unsigned (no signing certificate is configured).
+- **GitHub Actions CI & Nightly Builds** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Triggers on pushes to `main`/`agent/**` and `v*` tags, on PRs targeting `main`, on the nightly schedule, and on manual dispatch. Pushes and PRs build and test on `windows-latest` (including the real-QEMU integration suite; QEMU is installed in CI). Release binaries are published only for scheduled nightly runs (`02:00 UTC`), tags, and pushes to `main`: those runs publish `WinQemu-win-x64.zip` and `WinQemu-win-arm64.zip` under the **`WinQemu-Windows-Binaries`** workflow artifact (retained 30 days), smoke-launch the published exe, and then generate `SHA256SUMS.txt` and a package inventory in a separate `checksums` job from the downloaded artifact. Each ZIP contains the self-contained publish folder (`WinQemu.App.exe` plus its runtime files), `README.md`, and `THIRD_PARTY_NOTICES.md`. Packaging is currently **unpackaged self-contained executables via CI artifacts — no MSIX is produced yet**, and artifacts are unsigned (no signing certificate is configured).
 - **GitLab CI Nightly Pipeline** ([`.gitlab-ci.yml`](.gitlab-ci.yml)): Configure a GitLab Windows runner (tagged `windows`) and schedule a recurring pipeline (e.g. `0 2 * * *`) to run `build:windows` -> `test:windows` -> `package:binaries`, producing downloadable `WinQemu-win-x64.zip`, `WinQemu-win-arm64.zip`, and `SHA256SUMS.txt` job artifacts (30-day expiry).
 - **Local Standalone Binaries**: Running the `dotnet publish` command above produces a self-contained publish folder at `artifacts/win-x64` whose entry point is `WinQemu.App.exe` (bundling the Windows App SDK and .NET 10 runtime; download or point to QEMU in **Settings** or use the in-app **Install QEMU** button).
 

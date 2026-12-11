@@ -32,10 +32,16 @@ public static unsafe class FastFramebufferPresenter
         }
 
         // Issue #30: compute sizes in long so large dimensions cannot wrap an
-        // int product and defeat the bounds check before MemoryCopy.
+        // int product and defeat the bounds check before MemoryCopy. The pixel
+        // count itself is validated first: even the long product overflows for
+        // dimensions near int.MaxValue.
+        if ((long)width * height > int.MaxValue / 4)
+        {
+            return;
+        }
+
         var totalBytesLong = (long)width * height * 4;
-        if (totalBytesLong > int.MaxValue ||
-            sourceBgra.Length < totalBytesLong || destinationBgra.Length < totalBytesLong)
+        if (sourceBgra.Length < totalBytesLong || destinationBgra.Length < totalBytesLong)
         {
             return;
         }
@@ -150,10 +156,15 @@ public static unsafe class FastFramebufferPresenter
     public static void SaveBgraAsPng(string filePath, ReadOnlySpan<byte> bgraPixels, int width, int height)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        var requiredBytes = (long)width * height * 4;
-        if (width <= 0 || height <= 0 || requiredBytes > int.MaxValue || bgraPixels.Length < requiredBytes)
+        if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue / 4)
         {
-            throw new ArgumentException("Invalid framebuffer dimensions or buffer length.");
+            throw new ArgumentException("Invalid framebuffer dimensions.");
+        }
+
+        var requiredBytes = (long)width * height * 4;
+        if (bgraPixels.Length < requiredBytes)
+        {
+            throw new ArgumentException("Invalid framebuffer buffer length.");
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);

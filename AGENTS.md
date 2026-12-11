@@ -45,6 +45,9 @@ dotnet build WinQemu.sln
 dotnet test WinQemu.sln
 
 # Run individual test suites
+# The real-QEMU suite is skipped, not passed, when QEMU is unavailable:
+# install QEMU (qemu-system-x86_64.exe + qemu-img.exe) in a discoverable
+# location first. WHPX tests additionally require a working WHPX host.
 dotnet test tests/WinQemu.Tests.Unit/WinQemu.Tests.Unit.csproj
 dotnet test tests/WinQemu.Tests.FakeQmp/WinQemu.Tests.FakeQmp.csproj
 dotnet test tests/WinQemu.Tests.QemuIntegration/WinQemu.Tests.QemuIntegration.csproj

@@ -322,6 +322,7 @@ public sealed class RealQemuIntegrationTests
 
         ManagedVmSession? session = null;
         QemuProcessManager? procManager = null;
+        var vmId = string.Empty;
         try
         {
             var isoPath = Path.Combine(testRoot, "interactive-boot.iso");
@@ -342,6 +343,7 @@ public sealed class RealQemuIntegrationTests
                 customMemoryMiB: 256,
                 customVcpus: 1,
                 customDiskGiB: 1);
+            vmId = vm.Identity.Id;
 
             vm.Accelerator = VmAcceleratorMode.Tcg;
             vm.Firmware.FirmwareType = VmFirmwareType.Bios;
@@ -394,6 +396,9 @@ public sealed class RealQemuIntegrationTests
             // Always stop the guest, even when an assert above failed: a
             // leaked QEMU keeps inherited stdout handles open and hangs the
             // surrounding test pipeline long after the testhost has exited.
+            // StartVmAsync may have thrown while retaining a live session, so
+            // look it up by VM id instead of trusting the local variable.
+            try { session ??= procManager?.GetSession(vmId); } catch { }
             try { if (session is not null) await session.ForceStopAsync(); } catch { }
             try { if (procManager is not null) await procManager.DisposeAsync(); } catch { }
             try { Directory.Delete(testRoot, recursive: true); } catch { }

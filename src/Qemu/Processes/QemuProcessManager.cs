@@ -97,9 +97,28 @@ public sealed class ManagedVmSession : IAsyncDisposable
     /// Kills a swtpm process only after verifying the pid still belongs to a
     /// swtpm instance -- a recycled pid must never be killed.
     /// </summary>
-    private static void TryKillSwtpmProcess(int pid)
+    internal static bool IsSwtpmProcess(int pid)
     {
         if (pid <= 0 || pid == Environment.ProcessId)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var candidate = Process.GetProcessById(pid);
+            return !candidate.HasExited &&
+                   string.Equals(candidate.ProcessName, "swtpm", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryKillSwtpmProcess(int pid)
+    {
+        if (!IsSwtpmProcess(pid))
         {
             return;
         }
@@ -107,12 +126,6 @@ public sealed class ManagedVmSession : IAsyncDisposable
         try
         {
             using var adopted = Process.GetProcessById(pid);
-            if (adopted.HasExited ||
-                !string.Equals(adopted.ProcessName, "swtpm", StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
             adopted.Kill(entireProcessTree: true);
         }
         catch
@@ -388,7 +401,10 @@ public sealed class ManagedVmSession : IAsyncDisposable
                     using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     pollCts.CancelAfter(TimeSpan.FromSeconds(1));
                     var status = await Qmp.QueryStatusAsync(pollCts.Token).ConfigureAwait(false);
-                    if (!status.Running)
+                    // "running: false" only means the CPUs are not runnable --
+                    // a paused guest reports it too. Only an explicit shutdown
+                    // status proves the guest is going away.
+                    if (string.Equals(status.Status, "shutdown", StringComparison.OrdinalIgnoreCase))
                     {
                         return true;
                     }
@@ -405,7 +421,7 @@ public sealed class ManagedVmSession : IAsyncDisposable
             await Task.Delay(250, cancellationToken).ConfigureAwait(false);
         }
 
-        return HasProcessExitedSafe() || StateMachine.State is VmState.Stopped or VmState.Crashed;
+        return HasProcessExitedSafe() || StateMachine.State == VmState.Stopped;
     }
 
     /// <summary>
@@ -807,11 +823,10 @@ public sealed class QemuProcessManager : IAsyncDisposable
 
     private void OnSessionProcessExited(ManagedVmSession session)
     {
-        if (_sessions.TryGetValue(session.Vm.Identity.Id, out var current) &&
-            ReferenceEquals(current, session))
-        {
-            _sessions.TryRemove(session.Vm.Identity.Id, out _);
-        }
+        // Atomic key-and-value removal: a key-only TryRemove could delete a
+        // replacement session published by a new start in between.
+        _sessions.TryRemove(
+            new KeyValuePair<string, ManagedVmSession>(session.Vm.Identity.Id, session));
 
         var disposal = session.DisposeSafelyAsync();
         _pendingSessionDisposals[disposal] = 0;
@@ -1065,16 +1080,30 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 {
                     status = await qmpClient.QueryStatusAsync(cancellationToken).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch
                 {
+                    // cont succeeded; never fall back to the stale prelaunch
+                    // reply (it would map to Paused and overwrite the RESUME
+                    // event's Running state).
+                    status = null;
                 }
             }
 
             session.StartupHandshakeCompleted = true;
-            var mappedState = session.StateMachine.MapQmpRunState(status.Status);
+            var effectiveStatus = status?.Status ?? "running";
+            var mappedState = session.StateMachine.MapQmpRunState(effectiveStatus);
+            if (mappedState == VmState.Starting)
+            {
+                mappedState = VmState.Running;
+            }
+
             session.StateMachine.TransitionTo(
-                mappedState == VmState.Starting ? VmState.Running : mappedState,
-                $"QMP connected ({status.Status})");
+                mappedState,
+                $"QMP connected ({effectiveStatus})");
 
             return session;
         }
@@ -1122,10 +1151,8 @@ public sealed class QemuProcessManager : IAsyncDisposable
 
             if (HasExitedSafe(proc))
             {
-                if (_sessions.TryGetValue(vm.Identity.Id, out var current) && ReferenceEquals(current, session))
-                {
-                    _sessions.TryRemove(vm.Identity.Id, out _);
-                }
+                _sessions.TryRemove(
+                    new KeyValuePair<string, ManagedVmSession>(vm.Identity.Id, session));
 
                 try { await session.DisposeSafelyAsync().ConfigureAwait(false); } catch { }
             }
@@ -1267,9 +1294,12 @@ public sealed class QemuProcessManager : IAsyncDisposable
 
             session = new ManagedVmSession(vm, launchSpec, proc, qmpClient, logRotator, adoptedLockHandle);
             adoptedLockHandle = null;
-            if (lockRecord.SwtpmPid is int adoptedSwtpmPid &&
-                VmLockManager.IsProcessAliveWithStartTime(adoptedSwtpmPid, null))
+            var recordedSwtpmPid = lockRecord.SwtpmPid;
+            if (recordedSwtpmPid is int adoptedSwtpmPid &&
+                VmLockManager.IsProcessAliveWithStartTime(adoptedSwtpmPid, null) &&
+                ManagedVmSession.IsSwtpmProcess(adoptedSwtpmPid))
             {
+                // Never adopt a recycled PID belonging to an unrelated process.
                 session.AdoptedSwtpmPid = adoptedSwtpmPid;
             }
 

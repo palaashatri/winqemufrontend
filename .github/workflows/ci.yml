@@ -52,7 +52,9 @@ jobs:
         shell: pwsh
         # LaunchSmoke is excluded from CI: a hosted runner has no interactive
         # desktop session, so a window can never appear there. Run it locally.
-        run: pwsh scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&TestCategory!=LaunchSmoke" -ExtraArgs "--no-build"
+        # Excluded by fully-qualified name so it does not depend on how the
+        # adapter maps traits.
+        run: pwsh scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&FullyQualifiedName!~AppLaunchSmoke" -ExtraArgs "--no-build"
 
       # Issue #46: install QEMU so the integration suite actually runs in CI
       # instead of silently skipping, then fail the job if every test skipped
@@ -111,7 +113,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
-          Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-x64/ -Force
+          Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-x64/ -Force
           Compress-Archive -Path "artifacts/win-x64/*" -DestinationPath "artifacts/WinQemu-win-x64.zip" -Force
 
       - name: Publish Standalone Release Binaries (win-arm64)
@@ -119,7 +121,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
-          Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-arm64/ -Force
+          Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-arm64/ -Force
           Compress-Archive -Path "artifacts/win-arm64/*" -DestinationPath "artifacts/WinQemu-win-arm64.zip" -Force
 
       # Issue #52: prove the published single-file exe actually starts
@@ -225,8 +227,12 @@ jobs:
               $json = Get-Content $lock.FullName -Raw | ConvertFrom-Json
               foreach ($tfmProp in $json.dependencies.PSObject.Properties) {
                 foreach ($depProp in $tfmProp.Value.PSObject.Properties) {
-                  $requested = $depProp.Value.requested
-                  $inventory += "$projectName | $($depProp.Name) | $requested"
+                  $dependency = $depProp.Value
+                  if ($dependency.type -eq 'Project') { continue }
+                  # Transitive packages only carry 'resolved'; direct ones carry
+                  # 'requested' (a range). Prefer the resolved version.
+                  $version = if ($dependency.resolved) { $dependency.resolved } elseif ($dependency.requested) { $dependency.requested } else { '' }
+                  $inventory += "$projectName | $($depProp.Name) | $version"
                 }
               }
             }

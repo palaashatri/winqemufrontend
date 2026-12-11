@@ -22,12 +22,15 @@ stages:
   before_script:
     - |
       $ErrorActionPreference = "Stop"
-      $hasNet10 = $false
+      # global.json pins the SDK: a mere "some 10.x is installed" check would
+      # accept an older feature band that global.json then rejects.
+      $requiredSdk = (Get-Content (Join-Path $CI_PROJECT_DIR "global.json") -Raw | ConvertFrom-Json).sdk.version
+      $hasRequiredSdk = $false
       if (Get-Command dotnet -ErrorAction SilentlyContinue) {
         $sdks = & dotnet --list-sdks 2>$null
-        if ($sdks -match '^10\.') { $hasNet10 = $true }
+        if ($sdks -match ("^" + [regex]::Escape($requiredSdk))) { $hasRequiredSdk = $true }
       }
-      if (-not $hasNet10) {
+      if (-not $hasRequiredSdk) {
         $localDotnet = Join-Path $CI_PROJECT_DIR ".dotnet"
         New-Item -ItemType Directory -Path $localDotnet -Force | Out-Null
         $installScript = Join-Path $localDotnet "dotnet-install.ps1"
@@ -40,7 +43,7 @@ stages:
         if ($actualHash -ne $expectedHash) {
           throw "dotnet-install.ps1 SHA256 mismatch. Expected $expectedHash, got $actualHash. Refusing to execute."
         }
-        & $installScript -Channel "10.0" -InstallDir $localDotnet
+        & $installScript -Version $requiredSdk -InstallDir $localDotnet
         $env:DOTNET_ROOT = $localDotnet
         $env:PATH = "$localDotnet;$env:PATH"
       }
@@ -63,7 +66,7 @@ test:windows:
     # Shared script (scripts/test-all.ps1, issue #50): whole solution minus the
     # real-QEMU integration tests, which run explicitly below after installing
     # QEMU (issue #46) - the only intentional per-project invocation.
-    - powershell -File scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&TestCategory!=LaunchSmoke" -ExtraArgs "-p:TreatWarningsAsErrors=true"
+    - powershell -File scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&FullyQualifiedName!~AppLaunchSmoke" -ExtraArgs "-p:TreatWarningsAsErrors=true"
     # Pinned to the QEMU 11.1.0 build the project was verified against.
     - choco install qemu --version=2026.8.11 -y --no-progress
     - dotnet test tests/WinQemu.Tests.QemuIntegration/WinQemu.Tests.QemuIntegration.csproj --configuration Release --verbosity normal
@@ -83,11 +86,11 @@ package:binaries:
       New-Item -ItemType Directory -Path "artifacts" -Force | Out-Null
       # Not single-file: WinUI 3 crashes at startup when published that way.
       dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
-      Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-x64/ -Force
+      Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-x64/ -Force
       Compress-Archive -Path "artifacts/win-x64/*" -DestinationPath "artifacts/WinQemu-win-x64.zip" -Force
 
       dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
-      Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-arm64/ -Force
+      Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-arm64/ -Force
       Compress-Archive -Path "artifacts/win-arm64/*" -DestinationPath "artifacts/WinQemu-win-arm64.zip" -Force
 
       # Smoke-launch the x64 exe before publishing the artifact.

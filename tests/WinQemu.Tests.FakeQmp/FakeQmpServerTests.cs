@@ -366,8 +366,11 @@ public sealed class FakeQmpServerTests
 
         await using var client = new QmpClient();
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        // Bound the await itself: if the client never settles, the test must
+        // fail at the test deadline instead of hanging the run.
         await Assert.ThrowsAnyAsync<TimeoutException>(() =>
-            client.ConnectTcpLoopbackAsync(server.Port, TimeSpan.FromSeconds(3)));
+                client.ConnectTcpLoopbackAsync(server.Port, TimeSpan.FromSeconds(3)))
+            .WaitAsync(TimeSpan.FromSeconds(20));
         stopwatch.Stop();
 
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15),

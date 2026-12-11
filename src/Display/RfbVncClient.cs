@@ -37,7 +37,6 @@ public sealed class RfbVncClient : IAsyncDisposable
     private readonly HashSet<uint> _pressedKeysyms = [];
     private readonly ConcurrentDictionary<int, uint> _keysymByVirtualKey = new();
     private readonly CancellationTokenSource _disposeCts = new();
-    private long _lastDesktopResizeTickMs;
     private TcpClient? _tcpClient;
     private NetworkStream? _stream;
     private Task? _receiveLoopTask;
@@ -205,7 +204,13 @@ public sealed class RfbVncClient : IAsyncDisposable
         if (isDown)
         {
             keysym = MapWindowsVirtualKeyToX11Keysym(virtualKey, shiftPressed);
-            _keysymByVirtualKey[virtualKey] = keysym;
+            // Auto-repeat re-sends key-down with the *current* Shift state; the
+            // guest still holds the keysym from the first press, so keep it
+            // until the matching release.
+            if (!_keysymByVirtualKey.TryAdd(virtualKey, keysym))
+            {
+                keysym = _keysymByVirtualKey[virtualKey];
+            }
         }
         else if (!_keysymByVirtualKey.TryRemove(virtualKey, out keysym))
         {
@@ -330,11 +335,12 @@ public sealed class RfbVncClient : IAsyncDisposable
     /// Sends host clipboard text to guest via RFB ClientCutText (§32).
     /// Never throws if clipboard synchronization fails.
     /// </summary>
-    public async Task SendClipboardTextAsync(string text, CancellationToken cancellationToken = default)
+    /// <returns>True only when the text was actually written to a live connection.</returns>
+    public async Task<bool> SendClipboardTextAsync(string text, CancellationToken cancellationToken = default)
     {
         if (!IsConnected || _stream is null || string.IsNullOrEmpty(text))
         {
-            return;
+            return false;
         }
 
         try
@@ -345,10 +351,12 @@ public sealed class RfbVncClient : IAsyncDisposable
             BinaryPrimitives.WriteUInt32BigEndian(msg.AsSpan(4, 4), (uint)bytes.Length);
             bytes.CopyTo(msg.AsSpan(8));
             await SendBytesAsync(msg, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch
         {
             // Per §32: Clipboard failures must never crash or hang the VM.
+            return false;
         }
     }
 
@@ -561,17 +569,14 @@ public sealed class RfbVncClient : IAsyncDisposable
         var width = BinaryPrimitives.ReadUInt16BigEndian(serverInitBuf.AsSpan(0, 2));
         var height = BinaryPrimitives.ReadUInt16BigEndian(serverInitBuf.AsSpan(2, 2));
 
-        // Issue #30: verify ServerInit pixel format (bytes 4..19) matches the
-        // requested 32bpp true-colour BGRA order before accepting frames.
+        // ServerInit advertises the server's NATIVE format; the client's
+        // SetPixelFormat request (sent right after) asks for 32bpp BGRA and a
+        // conforming server translates. Rejecting a server that starts in
+        // e.g. 16-bit RGB565 would break a connection that used to work.
         var bitsPerPixel = serverInitBuf[4];
-        var trueColour = serverInitBuf[7];
-        var redShift = serverInitBuf[14];
-        var greenShift = serverInitBuf[15];
-        var blueShift = serverInitBuf[16];
-        if (bitsPerPixel != 32 || trueColour != 1 || redShift != 16 || greenShift != 8 || blueShift != 0)
+        if (bitsPerPixel is not (8 or 16 or 32))
         {
-            throw new InvalidDataException(
-                $"VNC ServerInit pixel format ({bitsPerPixel}bpp, true-colour={trueColour}, shifts R{redShift}/G{greenShift}/B{blueShift}) does not match requested 32bpp BGRA (R16/G8/B0).");
+            throw new InvalidDataException($"VNC ServerInit bits-per-pixel {bitsPerPixel} is invalid.");
         }
 
         var nameLen = BinaryPrimitives.ReadUInt32BigEndian(serverInitBuf.AsSpan(20, 4));
@@ -738,26 +743,10 @@ public sealed class RfbVncClient : IAsyncDisposable
                     throw new InvalidDataException($"VNC DesktopSize ({rw}x{rh}) exceeds safety limit.");
                 }
 
-                // Issue #30: rate-limit resizes to at most 2 per second (keep
-                // the first, ignore the rest) to stop realloc churn.
-                var nowMs = Environment.TickCount64;
-                bool isSizeChange;
-                lock (_fbLock)
-                {
-                    isSizeChange = rw != FramebufferWidth || rh != FramebufferHeight;
-                }
-
-                if (isSizeChange)
-                {
-                    var lastResizeMs = Interlocked.Read(ref _lastDesktopResizeTickMs);
-                    if (lastResizeMs != 0 && nowMs - lastResizeMs < 500)
-                    {
-                        continue;
-                    }
-
-                    Interlocked.Exchange(ref _lastDesktopResizeTickMs, nowMs);
-                }
-
+                // Every accepted size must reach the decoder: discarding a
+                // rapid second resize would leave the raw decoder clipping to
+                // the old dimensions. Allocation churn is bounded by the
+                // 256 MiB cap above, and presentation coalesces frames.
                 lock (_fbLock)
                 {
                     if (rw != FramebufferWidth || rh != FramebufferHeight)
