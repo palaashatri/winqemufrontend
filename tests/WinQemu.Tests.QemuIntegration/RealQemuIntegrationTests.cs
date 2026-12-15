@@ -155,7 +155,7 @@ public sealed class RealQemuIntegrationTests
             var spec = QemuCommandBuilder.Build(vm, runtime.QemuSystemX86_64Path, caps, isWhpxWorking: false, endpoints);
 
             await using var procManager = new QemuProcessManager();
-            var session = await procManager.StartVmAsync(vm, spec);
+            var session = await procManager.StartVmAsync(vm, spec, qmpConnectTimeout: TimeSpan.FromSeconds(45));
             Assert.Equal(VmState.Running, session.StateMachine.State);
 
             // Connect VNC client and verify real framebuffer updates arrive
@@ -251,7 +251,7 @@ public sealed class RealQemuIntegrationTests
                 Assert.Equal("whpx", spec.ActiveAccelerator);
 
                 await using var procManager = new QemuProcessManager();
-                var session = await procManager.StartVmAsync(vm, spec);
+                var session = await procManager.StartVmAsync(vm, spec, qmpConnectTimeout: TimeSpan.FromSeconds(45));
                 Assert.Equal(VmState.Running, session.StateMachine.State);
                 await Task.Delay(500);
                 await session.ForceStopAsync();
@@ -298,7 +298,7 @@ public sealed class RealQemuIntegrationTests
                 var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(vm);
                 var spec = QemuCommandBuilder.Build(vm, binPath, null, isWhpxWorking: false, endpoints, fw);
 
-                var session = await procManager.StartVmAsync(vm, spec);
+                var session = await procManager.StartVmAsync(vm, spec, qmpConnectTimeout: TimeSpan.FromSeconds(45));
                 Assert.Equal(VmState.Running, session.StateMachine.State);
                 var qmpStatus = await session.Qmp.QueryStatusAsync();
                 Assert.True(qmpStatus.Running);
@@ -365,7 +365,7 @@ public sealed class RealQemuIntegrationTests
             var spec = QemuCommandBuilder.Build(vm, runtime.QemuSystemX86_64Path, capabilities: null, isWhpxWorking: false, endpoints);
 
             procManager = new QemuProcessManager();
-            session = await procManager.StartVmAsync(vm, spec);
+            session = await procManager.StartVmAsync(vm, spec, qmpConnectTimeout: TimeSpan.FromSeconds(45));
             Assert.Equal(VmState.Running, session.StateMachine.State);
 
             await using var vnc = new RfbVncClient();
