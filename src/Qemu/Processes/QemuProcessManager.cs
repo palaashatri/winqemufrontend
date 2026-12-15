@@ -1216,6 +1216,15 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 session.AppendLog("ERROR", "Startup failed but QEMU process is still alive; session and VM lock retained.");
             }
 
+            if (!string.IsNullOrWhiteSpace(capturedStderr))
+            {
+                // Surface QEMU's own diagnostic with the failure: the bare QMP
+                // exception ("stream closed") does not say why QEMU exited.
+                throw new InvalidOperationException(
+                    $"{ex.Message}{Environment.NewLine}QEMU output: {capturedStderr.Trim()}",
+                    ex);
+            }
+
             throw;
         }
         }
