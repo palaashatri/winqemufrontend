@@ -21,7 +21,7 @@ public sealed record OfficialOsDownloadEntry(
 /// </summary>
 public static class OsDownloadCatalog
 {
-    public const string CurrentDebianPointRelease = "13.7.0";
+    public const string CurrentDebianPointRelease = "13.8.0";
 
     private static readonly IReadOnlyList<OfficialOsDownloadEntry> Entries =
     [
@@ -35,7 +35,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-virt-3.21.3-x86_64.iso",
             PublisherName: "Alpine Linux Development Team",
             ApproximateSizeBytes: 66_060_288,
-            Sha256Checksum: null,
+            Sha256Checksum: "f28171c35bbf623aa3cbaec4b8b29297f13095b892c1a283b15970f7eb490f2d",
             IsDirectIsoDownload: true),
 
         new(
@@ -48,7 +48,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-virt-3.21.3-aarch64.iso",
             PublisherName: "Alpine Linux Development Team",
             ApproximateSizeBytes: 63_963_136,
-            Sha256Checksum: null,
+            Sha256Checksum: "693b5d99d00b27688617d3c64a12848d8961a9b4240d1472c3fe66a327c31c0b",
             IsDirectIsoDownload: true),
 
         new(
@@ -74,7 +74,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: "https://releases.ubuntu.com/24.04/ubuntu-24.04.4-desktop-amd64.iso",
             PublisherName: "Canonical Ltd.",
             ApproximateSizeBytes: 6_184_752_947L,
-            Sha256Checksum: null,
+            Sha256Checksum: "3a4c9877b483ab46d7c3fbe165a0db275e1ae3cfe56a5657e5a47c2f99a99d1e",
             IsDirectIsoDownload: true),
 
         new(
@@ -100,7 +100,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: GetDebianCurrentNetinstIsoUrl(CurrentDebianPointRelease),
             PublisherName: "Debian Project",
             ApproximateSizeBytes: 661_651_456L,
-            Sha256Checksum: null,
+            Sha256Checksum: "3770c7a54890f7574a68a8b402e553806a81d6bccfb379554caad3a9a857931e",
             IsDirectIsoDownload: true),
 
         new(
@@ -113,7 +113,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: "https://download.freebsd.org/releases/amd64/amd64/ISO-IMAGES/14.5/FreeBSD-14.5-RELEASE-amd64-bootonly.iso",
             PublisherName: "The FreeBSD Project",
             ApproximateSizeBytes: 429_916_160L,
-            Sha256Checksum: null,
+            Sha256Checksum: "33dd8e0bc682a08fc22b67313f44f8932e0e4aef7d2c9004b75840d03c0f79e9",
             IsDirectIsoDownload: true),
 
         new(
@@ -126,7 +126,7 @@ public static class OsDownloadCatalog
             OfficialSourceUrl: "https://download.freebsd.org/releases/arm64/aarch64/ISO-IMAGES/14.5/FreeBSD-14.5-RELEASE-arm64-aarch64-bootonly.iso",
             PublisherName: "The FreeBSD Project",
             ApproximateSizeBytes: 398_458_880L,
-            Sha256Checksum: null,
+            Sha256Checksum: "f83d67f1206bbd7eec151000bd6971166a01d9683689977d9b9a0b9a57b65dac",
             IsDirectIsoDownload: true),
 
         new(

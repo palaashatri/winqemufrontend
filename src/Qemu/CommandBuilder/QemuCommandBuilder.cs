@@ -1283,6 +1283,8 @@ public static class QemuCommandBuilder
             }
         }
 
+        ValidateAdvancedSocketEndpoints(tokens);
+
         var structuredIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (structuredArgs is not null)
         {
@@ -1319,6 +1321,146 @@ public static class QemuCommandBuilder
             throw new ArgumentException(
                 $"Invalid advanced QEMU arguments: {string.Join(" ", warnings)}");
         }
+    }
+
+    /// <summary>
+    /// Rejects raw arguments that would expose QMP/HMP, a monitor, or another
+    /// service socket outside localhost. QEMU treats an omitted listening host
+    /// as 0.0.0.0, so an id-conflict check alone is not enough (§9-10, §56).
+    /// Repeatable local channels (pipe, unix, stdio, chardev bound to loopback)
+    /// remain valid.
+    /// </summary>
+    private static void ValidateAdvancedSocketEndpoints(IReadOnlyList<string> tokens)
+    {
+        var socketChardevs = new Dictionary<string, (bool Listening, string? Host, bool UsesFd)>(StringComparer.OrdinalIgnoreCase);
+        var endpoints = new List<(string Option, string Value)>();
+
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            if (token.Length < 2 || token[0] != '-')
+            {
+                continue;
+            }
+
+            var stripped = token.TrimStart('-');
+            var separator = stripped.IndexOf('=');
+            var option = (separator >= 0 ? stripped[..separator] : stripped).ToLowerInvariant();
+            string? value = separator >= 0 ? stripped[(separator + 1)..] : null;
+            if (value is null && i + 1 < tokens.Count && !tokens[i + 1].StartsWith('-'))
+            {
+                value = tokens[++i];
+            }
+
+            if (value is null)
+            {
+                continue;
+            }
+
+            if (option == "chardev")
+            {
+                var fields = ParseOptionFields(value);
+                var type = value.Split(',')[0];
+                if (string.Equals(type, "socket", StringComparison.OrdinalIgnoreCase) &&
+                    fields.TryGetValue("id", out var id))
+                {
+                    socketChardevs[id] = (
+                        Listening: IsEnabledOption(fields.GetValueOrDefault("server")) ||
+                                   IsEnabledOption(fields.GetValueOrDefault("listen")),
+                        Host: fields.GetValueOrDefault("host"),
+                        UsesFd: !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("fd")));
+                }
+            }
+            else if (option is "monitor" or "qmp" or "mon" or "serial" or "parallel" ||
+                     (option == "object" && value.StartsWith("monitor", StringComparison.OrdinalIgnoreCase)))
+            {
+                endpoints.Add((option, value));
+            }
+        }
+
+        foreach (var (id, chardev) in socketChardevs)
+        {
+            if (chardev.Listening && !chardev.UsesFd && !IsLoopbackHost(chardev.Host))
+            {
+                throw new ArgumentException(
+                    $"Advanced QEMU argument '-chardev socket,id={id}' listens on '{chardev.Host ?? "0.0.0.0"}' (an omitted host means every interface); bind the extra channel to 127.0.0.1 or remove it (§9-10, §56).");
+            }
+        }
+
+        foreach (var (option, value) in endpoints)
+        {
+            var fields = ParseOptionFields(value);
+            if (fields.TryGetValue("chardev", out var chardevId))
+            {
+                if (socketChardevs.TryGetValue(chardevId, out var chardev) &&
+                    chardev.Listening && !chardev.UsesFd && !IsLoopbackHost(chardev.Host))
+                {
+                    throw new ArgumentException(
+                        $"Advanced QEMU argument '-{option} {value}' attaches to socket chardev '{chardevId}' listening on '{chardev.Host ?? "0.0.0.0"}'; the monitor must stay on localhost (§9-10, §56).");
+                }
+
+                continue;
+            }
+
+            if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+            {
+                var host = ExtractTcpHost(value["tcp:".Length..].Split(',')[0]);
+                if (!IsLoopbackHost(host))
+                {
+                    throw new ArgumentException(
+                        $"Advanced QEMU argument '-{option} {value}' exposes the interface on '{host}' instead of localhost; use 127.0.0.1 (§9-10, §56).");
+                }
+            }
+        }
+    }
+
+    private static Dictionary<string, string> ParseOptionFields(string value)
+    {
+        var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in value.Split(','))
+        {
+            var separator = part.IndexOf('=');
+            if (separator > 0)
+            {
+                fields[part[..separator]] = part[(separator + 1)..];
+            }
+        }
+
+        return fields;
+    }
+
+    private static bool IsEnabledOption(string? value) =>
+        value is not null &&
+        (value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+         value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+         value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+         value == "1");
+
+    private static bool IsLoopbackHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return IPAddress.TryParse(host.Trim('[', ']'), out var address) && IPAddress.IsLoopback(address);
+    }
+
+    private static string ExtractTcpHost(string endpoint)
+    {
+        if (endpoint.StartsWith('['))
+        {
+            var close = endpoint.IndexOf(']');
+            return close > 0 ? endpoint[1..close] : endpoint[1..];
+        }
+
+        var lastColon = endpoint.LastIndexOf(':');
+        return lastColon > 0 ? endpoint[..lastColon] : string.Empty;
     }
 
     private static bool IsAdvancedOptionToken(string token, string optionName)

@@ -19,6 +19,7 @@ public sealed class VmProcessLockRecord
     public int? OwnerPid { get; set; }
     public DateTimeOffset? OwnerStartTimeUtc { get; set; }
     public int? SwtpmPid { get; set; }
+    public DateTimeOffset? SwtpmStartTimeUtc { get; set; }
     public int? SwtpmPort { get; set; }
 }
 

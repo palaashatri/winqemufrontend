@@ -65,13 +65,8 @@ public sealed class CloneManager
         clonedVm.Metadata.ClonedFromSnapshotName = fromSnapshotTag;
 
         var folderName = VmConfigurationStore.SanitizeFolderName(clonedVm.Identity.Name, clonedVm.Identity.Id);
-        var cloneDir = Path.Combine(targetLibraryDirectory, folderName);
-        if (Directory.Exists(cloneDir))
-        {
-            cloneDir = Path.Combine(targetLibraryDirectory, $"{folderName}-{clonedVm.Identity.Id[..8]}");
-        }
+        var cloneDir = ReserveCloneDirectory(targetLibraryDirectory, folderName, clonedVm.Identity.Id);
 
-        var createdCloneDir = !Directory.Exists(cloneDir);
         try
         {
         VmDirectoryLayout.EnsureStructure(cloneDir);
@@ -168,16 +163,64 @@ public sealed class CloneManager
         }
 
         await _configStore.SaveAsync(clonedVm, cloneDir, cancellationToken).ConfigureAwait(false);
+        // vm.json now identifies the directory's owner, so the reservation is
+        // no longer needed.
+        try { File.Delete(Path.Combine(cloneDir, ".clone-reservation")); } catch { }
         return clonedVm;
         }
         catch
         {
-            if (createdCloneDir && Directory.Exists(cloneDir))
+            if (Directory.Exists(cloneDir))
             {
                 try { Directory.Delete(cloneDir, recursive: true); } catch { }
             }
             throw;
         }
+    }
+
+    /// <summary>
+    /// Creates and reserves a clone directory. The reservation file is created
+    /// with <see cref="FileMode.CreateNew"/>, so two concurrent clones that
+    /// picked the same name cannot both write into it (the loser retries with a
+    /// suffixed name). An existing directory is never reused: it may belong to
+    /// another VM.
+    /// </summary>
+    private static string ReserveCloneDirectory(string libraryDirectory, string folderName, string cloneId)
+    {
+        Directory.CreateDirectory(libraryDirectory);
+        var shortId = cloneId.Length >= 8 ? cloneId[..8] : cloneId;
+        for (var suffix = 0; suffix < 100; suffix++)
+        {
+            var candidate = suffix switch
+            {
+                0 => Path.Combine(libraryDirectory, folderName),
+                1 => Path.Combine(libraryDirectory, $"{folderName}-{shortId}"),
+                _ => Path.Combine(libraryDirectory, $"{folderName}-{shortId}-{suffix}")
+            };
+
+            if (Directory.Exists(candidate))
+            {
+                continue;
+            }
+
+            Directory.CreateDirectory(candidate);
+            try
+            {
+                using var reservation = new FileStream(
+                    Path.Combine(candidate, ".clone-reservation"),
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None);
+                return candidate;
+            }
+            catch (IOException)
+            {
+                // Another clone reserved this name first; try the next suffix.
+            }
+        }
+
+        throw new IOException(
+            $"Could not reserve a clone directory for '{folderName}' under '{libraryDirectory}'.");
     }
 
     // Field-only check kept for compatibility. The async overloads below are
@@ -277,31 +320,45 @@ public sealed class CloneManager
                 }
 
                 var diskPath = ResolveDiskPath(disk.Path, otherVm.DirectoryPath);
-                if (qemuImg is not null &&
-                    string.Equals(disk.Media, "disk", StringComparison.OrdinalIgnoreCase) &&
+                if (string.Equals(disk.Media, "disk", StringComparison.OrdinalIgnoreCase) &&
                     diskPath is not null &&
                     File.Exists(diskPath))
                 {
-                    string? backing = null;
-                    try
+                    if (qemuImg is null)
                     {
-                        backing = await qemuImg.GetBackingFileAsync(diskPath, cancellationToken)
-                            .ConfigureAwait(false);
+                        // Fail closed: a qcow2 image can hide a backing file that
+                        // the config field does not record. Without qemu-img the
+                        // dependency cannot be ruled out.
+                        if (VmConfigurationStore.HasQcow2Magic(diskPath))
+                        {
+                            throw new InvalidOperationException(
+                                $"Cannot {operationName} '{targetVm.Identity.Name}': qemu-img is unavailable, so the backing chain of '{disk.Name}' in '{otherVm.Identity.Name}' cannot be verified. Configure a QEMU runtime (Settings) and retry.");
+                        }
                     }
-                    catch (OperationCanceledException)
+                    else
                     {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Uninspectable image: fall back to the field check for this disk.
-                    }
+                        string? backing;
+                        try
+                        {
+                            backing = await qemuImg.GetBackingFileAsync(diskPath, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new InvalidOperationException(
+                                $"Cannot {operationName} '{targetVm.Identity.Name}': the backing chain of '{disk.Name}' in '{otherVm.Identity.Name}' could not be inspected. Verify the image with qemu-img and retry.", ex);
+                        }
 
-                    if (!string.IsNullOrWhiteSpace(backing) &&
-                        targetDiskPaths.Contains(Path.GetFullPath(backing)))
-                    {
-                        isDependent = true;
-                        break;
+                        if (!string.IsNullOrWhiteSpace(backing) &&
+                            targetDiskPaths.Contains(Path.GetFullPath(backing)))
+                        {
+                            isDependent = true;
+                            break;
+                        }
                     }
                 }
             }

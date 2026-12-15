@@ -27,20 +27,28 @@ public sealed partial class VmDisplayWindow : Window
     private readonly RfbVncClient _vncClient = new();
     private WriteableBitmap? _bitmap;
     private byte[]? _presentBuffer;
-    private FramebufferUpdateEventArgs? _pendingFrame;
+    private PendingFrame? _pendingFrame;
     private int _presentQueued;
-    private int _frameDropped;
     private int _connectInProgress;
     private bool _isFullscreen;
     private bool _windowClosed;
     private readonly CancellationTokenSource _windowLifetimeCts = new();
     private bool _vncDisconnected;
     private byte _pointerButtonMask;
+    private byte _guestPointerMask;
     private int _lastGuestX;
     private int _lastGuestY;
     private bool _inputReleasedByHostKey;
     private bool _altGrHeld;
     private string? _lastSentClipboardText;
+
+    /// <summary>
+    /// A coalesced frame plus whether presenting it must copy the whole
+    /// snapshot because an earlier pending frame was replaced. Keeping the flag
+    /// on the frame it describes prevents a dropped-frame marker from being
+    /// consumed by a different present.
+    /// </summary>
+    private sealed record PendingFrame(FramebufferUpdateEventArgs Frame, bool RequiresFullCopy);
 
     public VmDisplayWindow(VmCardItem card, ManagedVmSession session)
     {
@@ -192,6 +200,8 @@ public sealed partial class VmDisplayWindow : Window
         }
 
         _pointerButtonMask = 0;
+        _guestPointerMask = 0;
+        _altGrHeld = false;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_windowClosed)
@@ -276,12 +286,22 @@ public sealed partial class VmDisplayWindow : Window
     // than the dispatcher drains; only the newest pending frame is kept.
     private void OnVncFrameUpdated(object? sender, FramebufferUpdateEventArgs e)
     {
-        if (Interlocked.Exchange(ref _pendingFrame, e) is not null)
+        // A replaced frame's dirty rectangles never reach the presenter, so the
+        // frame that replaces it carries a full-copy requirement of its own.
+        var candidate = new PendingFrame(e, RequiresFullCopy: false);
+        while (true)
         {
-            // A frame was coalesced away: its dirty rectangles never reach the
-            // presenter, so the next present must copy the full snapshot
-            // (which already contains both updates).
-            Interlocked.Exchange(ref _frameDropped, 1);
+            var previous = Interlocked.CompareExchange(ref _pendingFrame, candidate, null);
+            if (previous is null)
+            {
+                break;
+            }
+
+            candidate = new PendingFrame(e, RequiresFullCopy: true);
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _pendingFrame, candidate, previous), previous))
+            {
+                break;
+            }
         }
 
         if (Interlocked.Exchange(ref _presentQueued, 1) == 1)
@@ -305,7 +325,7 @@ public sealed partial class VmDisplayWindow : Window
 
             try
             {
-                PresentFrame(latest);
+                PresentFrame(latest.Frame, latest.RequiresFullCopy);
             }
             catch (Exception ex)
             {
@@ -325,7 +345,7 @@ public sealed partial class VmDisplayWindow : Window
         }
     }
 
-    private void PresentFrame(FramebufferUpdateEventArgs e)
+    private void PresentFrame(FramebufferUpdateEventArgs e, bool forceFullCopy)
     {
         if (_windowClosed || e.Width <= 0 || e.Height <= 0)
         {
@@ -348,8 +368,7 @@ public sealed partial class VmDisplayWindow : Window
         // Issue #45: the client carries dirty rectangles, so present through
         // the presenter into a persistent buffer instead of a full copy when
         // only part of the frame changed.
-        var frameDropped = Interlocked.Exchange(ref _frameDropped, 0) == 1;
-        if (_presentBuffer is null || _presentBuffer.Length < requiredBytes || frameDropped)
+        if (_presentBuffer is null || _presentBuffer.Length < requiredBytes || forceFullCopy)
         {
             _presentBuffer = new byte[requiredBytes];
             e.BgraPixels.CopyTo(_presentBuffer, 0);
@@ -554,6 +573,7 @@ public sealed partial class VmDisplayWindow : Window
         try
         {
             await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, 0);
+            _guestPointerMask = 0;
             await _vncClient.ReleaseAllPressedKeysAsync();
         }
         catch (Exception ex)
@@ -565,6 +585,7 @@ public sealed partial class VmDisplayWindow : Window
     private async void OnViewportLostFocus(object sender, RoutedEventArgs e)
     {
         _pointerButtonMask = 0;
+        _altGrHeld = false;
         UpdateViewportCaptureVisualState(hasFocus: false, releasedByHostKey: _inputReleasedByHostKey);
         await ReleaseGuestPointerAndKeysAsync();
     }
@@ -599,6 +620,7 @@ public sealed partial class VmDisplayWindow : Window
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
             _pointerButtonMask = 0;
+            _altGrHeld = false;
             await ReleaseGuestPointerAndKeysAsync();
         }
         else
@@ -641,10 +663,15 @@ public sealed partial class VmDisplayWindow : Window
         _pointerButtonMask = 0;
         if (!_vncClient.IsConnected)
         {
+            _guestPointerMask = 0;
             return;
         }
 
-        try { await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, 0); }
+        try
+        {
+            await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, 0);
+            _guestPointerMask = 0;
+        }
         catch (Exception ex) { ReportActionFailure("Release pointer", ex); }
     }
 
@@ -654,6 +681,7 @@ public sealed partial class VmDisplayWindow : Window
         if (!_vncClient.IsConnected)
         {
             _pointerButtonMask = 0;
+            _guestPointerMask = 0;
             return;
         }
 
@@ -664,14 +692,6 @@ public sealed partial class VmDisplayWindow : Window
         if (pt.Properties.IsRightButtonPressed) nextMask |= 4;
         _pointerButtonMask = nextMask;
         await SendMappedPointerAsync(e, _pointerButtonMask, updateFooterStatus: false);
-
-        // Release outside the placement rect maps to null above; still ensure
-        // the guest sees mask 0 when no button remains pressed.
-        if (_pointerButtonMask == 0)
-        {
-            try { await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, 0); }
-            catch (Exception ex) { ReportActionFailure("Release pointer", ex); }
-        }
     }
 
     // Issue #45: RFB wheel buttons 4/5 are bits 3/4 of the pointer mask.
@@ -733,11 +753,20 @@ public sealed partial class VmDisplayWindow : Window
             VmDisplayScalingMode.FitAspectRatio);
         if (mapped is null)
         {
-            // Release over a letterbox bar: forward the remaining mask at the
-            // last valid coordinate so the guest sees the button release.
-            if (mask != 0)
+            // Never send presses or movement for a pointer that is over a
+            // letterbox bar: the coordinates would be outside the guest's
+            // framebuffer. Deliver only releases of buttons the guest already
+            // knows about, at the last valid coordinate, preserving partial
+            // releases while another button stays held.
+            var releasedMask = (byte)(_guestPointerMask & ~mask);
+            if (releasedMask != 0)
             {
-                try { await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, mask); }
+                var newGuestMask = (byte)(_guestPointerMask & mask);
+                try
+                {
+                    await _vncClient.SendPointerEventAsync(_lastGuestX, _lastGuestY, newGuestMask);
+                    _guestPointerMask = newGuestMask;
+                }
                 catch (Exception ex) { ReportActionFailure("Send pointer release", ex); }
             }
 
@@ -755,6 +784,7 @@ public sealed partial class VmDisplayWindow : Window
         try
         {
             await _vncClient.SendPointerEventAsync(gx, gy, mask);
+            _guestPointerMask = mask;
         }
         catch (Exception ex)
         {

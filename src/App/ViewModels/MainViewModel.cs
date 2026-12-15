@@ -357,6 +357,10 @@ public sealed class MainViewModel : IAsyncDisposable
 
     public MainViewModel()
     {
+        // Storage operations (export inspection, rebase, import verification)
+        // must use the runtime selected in Settings, not just the default
+        // install locations.
+        _vmStore.QemuImgPathOverride = RuntimeInfo.QemuImgPath;
         _cloneManager = new CloneManager(_vmStore);
     }
 
@@ -406,6 +410,7 @@ public sealed class MainViewModel : IAsyncDisposable
     public async Task RefreshRuntimeAndAccelerationAsync(CancellationToken cancellationToken = default)
     {
         RuntimeInfo = QemuRuntimeLocator.Discover(Settings);
+        _vmStore.QemuImgPathOverride = RuntimeInfo.QemuImgPath;
         QemuTargetCapabilities? x64Caps = null;
 
         if (RuntimeInfo.IsAvailable)
@@ -480,6 +485,11 @@ public sealed class MainViewModel : IAsyncDisposable
                 StatusText = skippedCount > 0
                     ? $"{skippedCount} VM configuration(s) in the library could not be read and were skipped. Check the vm.json files in '{Settings.VmStorageDirectory}'."
                     : string.Empty;
+            }
+            else
+            {
+                // Clear a stale warning when the library no longer exists.
+                StatusText = string.Empty;
             }
         }
         catch
@@ -869,6 +879,15 @@ public sealed class MainViewModel : IAsyncDisposable
             var preset = GuestPresetCatalog.GetByIdOrDefault(item.PresetId);
             var folderName = VmConfigurationStore.SanitizeFolderName(item.Name, Guid.NewGuid().ToString("N"));
             var vmDir = Path.Combine(Settings.VmStorageDirectory, folderName);
+
+            // Never reuse an existing directory: a real user VM can share the
+            // demo's display name, and writing the demo config and boot media
+            // there would overwrite its vm.json and disk.
+            for (var suffix = 2; Directory.Exists(vmDir); suffix++)
+            {
+                vmDir = Path.Combine(Settings.VmStorageDirectory, $"{folderName}-{suffix}");
+            }
+
             VmDirectoryLayout.EnsureStructure(vmDir);
 
             var isoPath = Path.Combine(vmDir, VmDirectoryLayout.DisksSubdir, "boot-media.iso");
@@ -1095,41 +1114,43 @@ public sealed class MainViewModel : IAsyncDisposable
 
             throw;
         }
-        var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(card.Vm);
+        QemuRuntimeEndpoints endpoints;
         SwtpmManager? swtpm = null;
-
-        // Start managed swtpm when TPM 2.0 is enabled; fail honestly if swtpm is missing (§24, §87)
-        if (card.Vm.Security.EnableTpm2)
-        {
-            if (string.IsNullOrWhiteSpace(card.Vm.DirectoryPath) || endpoints.TpmEmulatorPort is not > 0)
-            {
-                card.State = VmState.Stopped;
-                throw new InvalidOperationException("TPM 2.0 requires a persisted VM storage directory and local control port (§24).");
-            }
-
-            swtpm = new SwtpmManager(VmDirectoryLayout.GetTpmStateDirectory(card.Vm.DirectoryPath));
-            var activeTpmPort = await swtpm.StartIfAvailableAsync(
-                endpoints.TpmEmulatorPort.Value,
-                RuntimeInfo.DirectoryPath,
-                cancellationToken);
-            if (activeTpmPort is null)
-            {
-                await swtpm.DisposeAsync();
-                card.State = VmState.Stopped;
-                throw new InvalidOperationException(
-                    "TPM 2.0 is enabled for this VM, but the swtpm binary was not found. Install swtpm or disable TPM 2.0 in Hardware settings (§24).");
-            }
-
-            endpoints = endpoints with
-            {
-                TpmEmulatorPort = activeTpmPort,
-                TpmSocketPath = swtpm.ControlSocketPath
-            };
-        }
-
         QemuLaunchSpec spec;
+
+        // Endpoint allocation, TPM startup and launch-spec construction share
+        // one rollback boundary: any failure must release the TPM and leave the
+        // card retryable instead of stuck in Starting.
         try
         {
+            endpoints = QemuCommandBuilder.AllocateLocalEndpoints(card.Vm);
+
+            // Start managed swtpm when TPM 2.0 is enabled; fail honestly if swtpm is missing (§24, §87)
+            if (card.Vm.Security.EnableTpm2)
+            {
+                if (string.IsNullOrWhiteSpace(card.Vm.DirectoryPath) || endpoints.TpmEmulatorPort is not > 0)
+                {
+                    throw new InvalidOperationException("TPM 2.0 requires a persisted VM storage directory and local control port (§24).");
+                }
+
+                swtpm = new SwtpmManager(VmDirectoryLayout.GetTpmStateDirectory(card.Vm.DirectoryPath));
+                var activeTpmPort = await swtpm.StartIfAvailableAsync(
+                    endpoints.TpmEmulatorPort.Value,
+                    RuntimeInfo.DirectoryPath,
+                    cancellationToken);
+                if (activeTpmPort is null)
+                {
+                    throw new InvalidOperationException(
+                        "TPM 2.0 is enabled for this VM, but the swtpm binary was not found. Install swtpm or disable TPM 2.0 in Hardware settings (§24).");
+                }
+
+                endpoints = endpoints with
+                {
+                    TpmEmulatorPort = activeTpmPort,
+                    TpmSocketPath = swtpm.ControlSocketPath
+                };
+            }
+
             spec = BuildLaunchSpecForVm(card.Vm, endpoints);
         }
         catch (InvalidOperationException ex) when (
@@ -1153,8 +1174,8 @@ public sealed class MainViewModel : IAsyncDisposable
         }
         catch
         {
-            // Any other build failure (e.g. Secure Boot firmware missing) must
-            // not leak the already-started TPM emulator or leave the card in
+            // Any other failure (TPM startup, missing firmware, ...) must not
+            // leak the already-started TPM emulator or leave the card in
             // Starting forever.
             if (swtpm is not null)
             {

@@ -47,7 +47,9 @@ dotnet test WinQemu.sln
 # Run individual test suites
 # The real-QEMU suite is skipped, not passed, when QEMU is unavailable:
 # install QEMU (qemu-system-x86_64.exe + qemu-img.exe) in a discoverable
-# location first. WHPX tests additionally require a working WHPX host.
+# location first. WHPX tests additionally require a working WHPX host, and
+# the multi-architecture boot test requires at least three bootable targets
+# among i386/aarch64/riscv64/ppc64 (it skips otherwise).
 dotnet test tests/WinQemu.Tests.Unit/WinQemu.Tests.Unit.csproj
 dotnet test tests/WinQemu.Tests.FakeQmp/WinQemu.Tests.FakeQmp.csproj
 dotnet test tests/WinQemu.Tests.QemuIntegration/WinQemu.Tests.QemuIntegration.csproj
@@ -56,9 +58,10 @@ dotnet test tests/WinQemu.Tests.UiAutomation/WinQemu.Tests.UiAutomation.csproj
 # Launch the WinUI 3 application (unpackaged desktop mode)
 dotnet run --project src/App/WinQemu.App.csproj
 
-# Publish standalone self-contained single-file Release binaries locally (win-x64 / win-arm64)
-dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-x64
-dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-arm64
+# Publish standalone self-contained Release binaries locally (win-x64 / win-arm64)
+# Not single-file: WinUI 3 crashes at startup when published that way; ship the folder as a ZIP.
+dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
+dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
 
 # Run the automated visual & multi-architecture VM boot QA tour
 dotnet run --project src/App/WinQemu.App.csproj -- --qa-tour docs/qa-screenshots

@@ -78,6 +78,7 @@ public sealed class ManagedVmSession : IAsyncDisposable
     public string? VncPassword { get; internal set; }
     public bool IsSerialConnected { get; private set; }
     internal int? AdoptedSwtpmPid { get; set; }
+    internal DateTimeOffset? AdoptedSwtpmStartTimeUtc { get; set; }
     internal bool StartupHandshakeCompleted { get; set; }
     internal event Action<ManagedVmSession>? ProcessExitedTerminal;
     private bool _keepCompanionsOnDispose;
@@ -116,9 +117,13 @@ public sealed class ManagedVmSession : IAsyncDisposable
         }
     }
 
-    private static void TryKillSwtpmProcess(int pid)
+    private static void TryKillSwtpmProcess(int pid, DateTimeOffset? startTimeUtc)
     {
-        if (!IsSwtpmProcess(pid))
+        // A legacy PID-only record is not identity proof: a recycled PID must
+        // never be killed.
+        if (startTimeUtc is null ||
+            !VmLockManager.IsProcessAliveWithStartTime(pid, startTimeUtc) ||
+            !IsSwtpmProcess(pid))
         {
             return;
         }
@@ -361,7 +366,7 @@ public sealed class ManagedVmSession : IAsyncDisposable
             return;
         }
 
-        if (HasProcessExitedSafe() || StateMachine.State is VmState.Stopped or VmState.Crashed)
+        if (HasProcessExitedSafe() || StateMachine.State == VmState.Stopped)
         {
             return;
         }
@@ -389,7 +394,8 @@ public sealed class ManagedVmSession : IAsyncDisposable
         while (DateTimeOffset.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (HasProcessExitedSafe() || StateMachine.State is VmState.Stopped or VmState.Crashed)
+            // A generic Crashed state is not proof that the process exited.
+            if (HasProcessExitedSafe() || StateMachine.State == VmState.Stopped)
             {
                 return true;
             }
@@ -623,12 +629,14 @@ public sealed class ManagedVmSession : IAsyncDisposable
         }
         else if (AdoptedSwtpmPid is int adoptedPid)
         {
+            var adoptedStartTime = AdoptedSwtpmStartTimeUtc;
             AdoptedSwtpmPid = null;
+            AdoptedSwtpmStartTimeUtc = null;
             var qemuPid = -1;
             try { qemuPid = _process.Id; } catch { }
             if (adoptedPid != qemuPid)
             {
-                TryKillSwtpmProcess(adoptedPid);
+                TryKillSwtpmProcess(adoptedPid, adoptedStartTime);
             }
         }
     }
@@ -787,8 +795,10 @@ public sealed class ManagedVmSession : IAsyncDisposable
             }
             else if (AdoptedSwtpmPid is int adoptedPid)
             {
+                var adoptedStartTime = AdoptedSwtpmStartTimeUtc;
                 AdoptedSwtpmPid = null;
-                TryKillSwtpmProcess(adoptedPid);
+                AdoptedSwtpmStartTimeUtc = null;
+                TryKillSwtpmProcess(adoptedPid, adoptedStartTime);
             }
         }
 
@@ -809,16 +819,31 @@ public sealed class QemuProcessManager : IAsyncDisposable
     private readonly ConcurrentDictionary<string, ManagedVmSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _startsInFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Task, byte> _pendingSessionDisposals = new();
+    private readonly Lock _sessionsGate = new();
     private int _managerDisposed;
 
     private bool TryClaimStart(string vmId) => _startsInFlight.TryAdd(vmId, 0);
 
     private void ReleaseStart(string vmId) => _startsInFlight.TryRemove(vmId, out _);
 
-    private void TrackSession(ManagedVmSession session)
+    /// <summary>
+    /// Publishes a session unless the manager was already disposed. The gate
+    /// closes the start/dispose race: either the session is tracked and the
+    /// disposal loop sees it, or this returns false and the caller cleans up.
+    /// </summary>
+    private bool TryTrackSession(ManagedVmSession session)
     {
-        session.ProcessExitedTerminal += OnSessionProcessExited;
-        _sessions[session.Vm.Identity.Id] = session;
+        lock (_sessionsGate)
+        {
+            if (Volatile.Read(ref _managerDisposed) == 1)
+            {
+                return false;
+            }
+
+            session.ProcessExitedTerminal += OnSessionProcessExited;
+            _sessions[session.Vm.Identity.Id] = session;
+            return true;
+        }
     }
 
     private void OnSessionProcessExited(ManagedVmSession session)
@@ -996,7 +1021,25 @@ public sealed class QemuProcessManager : IAsyncDisposable
         var session = new ManagedVmSession(vm, launchSpec, proc, qmpClient, logRotator, lockHandle, companionResource);
         session.VncPassword = launchSpec.VncPassword;
         session.AttachProcessStreamsAndEvents();
-        TrackSession(session);
+        if (!TryTrackSession(session))
+        {
+            // The manager was disposed while this start was in flight: stop
+            // what we just started instead of leaking an untracked session.
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    await proc.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
+
+            try { await session.DisposeAsync().ConfigureAwait(false); } catch { }
+            throw new ObjectDisposedException(nameof(QemuProcessManager));
+        }
 
         try
         {
@@ -1007,6 +1050,7 @@ public sealed class QemuProcessManager : IAsyncDisposable
                 DateTimeOffset? ownerStartTimeUtc = DateTimeOffset.UtcNow;
                 try { ownerStartTimeUtc = Process.GetCurrentProcess().StartTime.ToUniversalTime(); } catch { }
                 int? swtpmPid = null;
+                DateTimeOffset? swtpmStartTimeUtc = null;
                 int? swtpmPort = launchSpec.Endpoints.TpmEmulatorPort;
                 if (companionResource is not null)
                 {
@@ -1016,6 +1060,16 @@ public sealed class QemuProcessManager : IAsyncDisposable
                         if (companionType.GetProperty("SwtpmProcessId")?.GetValue(companionResource) is int companionPid)
                         {
                             swtpmPid = companionPid;
+                            // Persist the start time so a recycled PID is never
+                            // adopted or killed after a restart.
+                            try
+                            {
+                                using var swtpmProcess = Process.GetProcessById(companionPid);
+                                swtpmStartTimeUtc = swtpmProcess.StartTime.ToUniversalTime();
+                            }
+                            catch
+                            {
+                            }
                         }
 
                         if (swtpmPort is null &&
@@ -1043,6 +1097,7 @@ public sealed class QemuProcessManager : IAsyncDisposable
                         OwnerPid = Environment.ProcessId,
                         OwnerStartTimeUtc = ownerStartTimeUtc,
                         SwtpmPid = swtpmPid,
+                        SwtpmStartTimeUtc = swtpmStartTimeUtc,
                         SwtpmPort = swtpmPort
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -1296,11 +1351,13 @@ public sealed class QemuProcessManager : IAsyncDisposable
             adoptedLockHandle = null;
             var recordedSwtpmPid = lockRecord.SwtpmPid;
             if (recordedSwtpmPid is int adoptedSwtpmPid &&
-                VmLockManager.IsProcessAliveWithStartTime(adoptedSwtpmPid, null) &&
+                lockRecord.SwtpmStartTimeUtc is { } adoptedSwtpmStartTime &&
+                VmLockManager.IsProcessAliveWithStartTime(adoptedSwtpmPid, adoptedSwtpmStartTime) &&
                 ManagedVmSession.IsSwtpmProcess(adoptedSwtpmPid))
             {
                 // Never adopt a recycled PID belonging to an unrelated process.
                 session.AdoptedSwtpmPid = adoptedSwtpmPid;
+                session.AdoptedSwtpmStartTimeUtc = adoptedSwtpmStartTime;
             }
 
             session.AttachProcessStreamsAndEvents();
@@ -1317,7 +1374,12 @@ public sealed class QemuProcessManager : IAsyncDisposable
             // deleted after that start), so VncPassword stays null and the
             // display surface reports the auth failure honestly.
 
-            TrackSession(session);
+            if (!TryTrackSession(session))
+            {
+                try { await session.DisposeAsync().ConfigureAwait(false); } catch { }
+                return null;
+            }
+
             return session;
         }
         catch
@@ -1353,7 +1415,14 @@ public sealed class QemuProcessManager : IAsyncDisposable
             return;
         }
 
-        foreach (var session in _sessions.Values.ToList())
+        List<ManagedVmSession> sessions;
+        lock (_sessionsGate)
+        {
+            sessions = _sessions.Values.ToList();
+            _sessions.Clear();
+        }
+
+        foreach (var session in sessions)
         {
             try
             {
@@ -1363,7 +1432,6 @@ public sealed class QemuProcessManager : IAsyncDisposable
             {
             }
         }
-        _sessions.Clear();
 
         var pending = _pendingSessionDisposals.Keys.ToArray();
         if (pending.Length > 0)

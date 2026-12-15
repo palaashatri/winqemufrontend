@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
@@ -42,9 +43,8 @@ public sealed partial class MainWindow : Window
     private RfbVncClient? _embeddedVncClient;
     private WriteableBitmap? _embeddedBitmap;
     private byte[]? _embeddedPresentBuffer;
-    private FramebufferUpdateEventArgs? _pendingEmbeddedFrame;
+    private PendingEmbeddedFrame? _pendingEmbeddedFrame;
     private int _embeddedPresentQueued;
-    private int _embeddedFrameDropped;
     private int _embeddedVncReconnectAttempts;
     private int _embeddedVncReconnectInProgress;
     private bool _embeddedVncDisconnected;
@@ -56,12 +56,36 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _attachCts;
     private DispatcherTimer? _metricsTimer;
     private byte _embeddedPointerMask;
+    private byte _embeddedGuestPointerMask;
     private bool _isFullscreen;
     private bool _allowCloseConfirmed;
     private bool _suppressConsoleSelectorAttach;
     private bool _inputReleasedByHostKey;
     private bool _altGrHeld;
     private bool _isIsoDownloadInProgress;
+
+    // Official ISO downloads are streamed into the cache; both limits bound
+    // what an unexpected/redirected endpoint can write to disk.
+    private const long MaxIsoDownloadBytes = 16L * 1024 * 1024 * 1024;
+    private static readonly TimeSpan IsoDownloadTimeout = TimeSpan.FromMinutes(60);
+    private static readonly string[] TrustedDownloadDomains =
+    [
+        "alpinelinux.org",
+        "ubuntu.com",
+        "fedoraproject.org",
+        "fedorapeople.org",
+        "debian.org",
+        "freebsd.org",
+        "redhat.com"
+    ];
+
+    /// <summary>
+    /// A coalesced frame plus whether presenting it must copy the whole
+    /// snapshot because an earlier pending frame was replaced. Keeping the flag
+    /// on the frame it describes prevents a dropped-frame marker from being
+    /// consumed by a different present.
+    /// </summary>
+    private sealed record PendingEmbeddedFrame(FramebufferUpdateEventArgs Frame, bool RequiresFullCopy);
 
     private static HttpClient CreateIsoDownloadHttpClient()
     {
@@ -71,6 +95,71 @@ public sealed partial class MainWindow : Window
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("WinQEMU/1.0");
         return client;
+    }
+
+    private static void EnsureTrustedDownloadUri(Uri uri)
+    {
+        var trusted = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                      TrustedDownloadDomains.Any(domain =>
+                          string.Equals(uri.Host, domain, StringComparison.OrdinalIgnoreCase) ||
+                          uri.Host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase));
+        if (!trusted)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to download from '{uri}': only official HTTPS distribution domains are allowed.");
+        }
+    }
+
+    private static bool LooksLikeIso9660(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length < 0x8006)
+            {
+                return false;
+            }
+
+            stream.Position = 0x8000;
+            Span<byte> header = stackalloc byte[6];
+            if (stream.Read(header) != header.Length)
+            {
+                return false;
+            }
+
+            // Volume descriptor: type 1 (primary), identifier "CD001".
+            return header[0] == 1 &&
+                   header[1] == (byte)'C' && header[2] == (byte)'D' &&
+                   header[3] == (byte)'0' && header[4] == (byte)'0' && header[5] == (byte)'1';
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsUsableCachedIso(string path, OfficialOsDownloadEntry entry)
+    {
+        try
+        {
+            if (new FileInfo(path).Length == 0 || !LooksLikeIso9660(path))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.Sha256Checksum))
+            {
+                using var stream = File.OpenRead(path);
+                var hash = Convert.ToHexString(SHA256.HashData(stream));
+                return string.Equals(hash, entry.Sha256Checksum, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public MainWindow()
@@ -866,6 +955,7 @@ public sealed partial class MainWindow : Window
                 _activeConsoleSession = null;
             }
             _embeddedPointerMask = 0;
+            _embeddedGuestPointerMask = 0;
             _inputReleasedByHostKey = false;
             EmbeddedFramebufferImage.Source = null;
             _embeddedBitmap = null;
@@ -964,11 +1054,23 @@ public sealed partial class MainWindow : Window
     private void OnEmbeddedVncFrameUpdated(object? sender, FramebufferUpdateEventArgs e)
     {
         Interlocked.Exchange(ref _embeddedVncReconnectAttempts, 0);
-        if (Interlocked.Exchange(ref _pendingEmbeddedFrame, e) is not null)
+
+        // A replaced frame's dirty rectangles never reach the presenter, so the
+        // frame that replaces it must carry a full-copy requirement of its own.
+        var candidate = new PendingEmbeddedFrame(e, RequiresFullCopy: false);
+        while (true)
         {
-            // A coalesced-away frame's dirty rectangles never reach the
-            // presenter; force a full copy of the next (complete) snapshot.
-            Interlocked.Exchange(ref _embeddedFrameDropped, 1);
+            var previous = Interlocked.CompareExchange(ref _pendingEmbeddedFrame, candidate, null);
+            if (previous is null)
+            {
+                break;
+            }
+
+            candidate = new PendingEmbeddedFrame(e, RequiresFullCopy: true);
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _pendingEmbeddedFrame, candidate, previous), previous))
+            {
+                break;
+            }
         }
 
         if (Interlocked.Exchange(ref _embeddedPresentQueued, 1) == 1)
@@ -992,7 +1094,7 @@ public sealed partial class MainWindow : Window
 
             try
             {
-                PresentEmbeddedFrame(latest);
+                PresentEmbeddedFrame(latest.Frame, latest.RequiresFullCopy);
             }
             catch
             {
@@ -1011,7 +1113,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void PresentEmbeddedFrame(FramebufferUpdateEventArgs e)
+    private void PresentEmbeddedFrame(FramebufferUpdateEventArgs e, bool forceFullCopy)
     {
         if (e.Width <= 0 || e.Height <= 0)
         {
@@ -1031,8 +1133,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var frameDropped = Interlocked.Exchange(ref _embeddedFrameDropped, 0) == 1;
-        if (_embeddedPresentBuffer is null || _embeddedPresentBuffer.Length < requiredBytes || frameDropped)
+        if (_embeddedPresentBuffer is null || _embeddedPresentBuffer.Length < requiredBytes || forceFullCopy)
         {
             _embeddedPresentBuffer = new byte[requiredBytes];
             e.BgraPixels.CopyTo(_embeddedPresentBuffer, 0);
@@ -1066,6 +1167,8 @@ public sealed partial class MainWindow : Window
         }
 
         _embeddedPointerMask = 0;
+        _embeddedGuestPointerMask = 0;
+        _altGrHeld = false;
         var session = _activeConsoleSession;
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -1246,6 +1349,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await client.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0);
+            _embeddedGuestPointerMask = 0;
             await client.ReleaseAllPressedKeysAsync();
         }
         catch (Exception ex)
@@ -1434,15 +1538,26 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await DetachEmbeddedVncClientAsync(_embeddedVncClient);
-        _embeddedPointerMask = 0;
-        _inputReleasedByHostKey = false;
+        // Only tear down the embedded display when it belongs to the VM that was
+        // stopped; the console may be showing a different running VM.
+        if (ReferenceEquals(_activeConsoleSession, session))
+        {
+            await DetachEmbeddedVncClientAsync(_embeddedVncClient);
+            _embeddedPointerMask = 0;
+            _embeddedGuestPointerMask = 0;
+            _altGrHeld = false;
+            _inputReleasedByHostKey = false;
+            EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
+            EmbeddedOverlayTitle.Text = $"{card.Name} Powered Off";
+            EmbeddedOverlaySubtitle.Text = "Virtual machine stopped.";
+            UpdateConsoleCaptureVisualState(hasFocus: false);
+        }
+
         card.State = session.StateMachine.State;
-        UpdateConsoleToolbarForSelectedVm(card);
-        EmbeddedDisplayOverlay.Visibility = Visibility.Visible;
-        EmbeddedOverlayTitle.Text = $"{card.Name} Powered Off";
-        EmbeddedOverlaySubtitle.Text = "Virtual machine stopped.";
-        UpdateConsoleCaptureVisualState(hasFocus: false);
+        if (ReferenceEquals(_viewModel.SelectedVm, card))
+        {
+            UpdateConsoleToolbarForSelectedVm(card);
+        }
         RefreshTopStatusBanners();
         GlobalStatusText.Text = $"Force stopped '{card.Name}'.";
     }
@@ -1730,6 +1845,7 @@ public sealed partial class MainWindow : Window
     private async void OnConsoleLostFocus(object sender, RoutedEventArgs e)
     {
         _embeddedPointerMask = 0;
+        _altGrHeld = false;
         UpdateConsoleCaptureVisualState(hasFocus: false, releasedByHostKey: _inputReleasedByHostKey);
         await ReleaseEmbeddedGuestPointerAndKeysAsync();
     }
@@ -1937,12 +2053,6 @@ public sealed partial class MainWindow : Window
         if (pt.Properties.IsRightButtonPressed) nextMask |= 4;
         _embeddedPointerMask = nextMask;
         await ForwardEmbeddedPointerAsync(e, _embeddedPointerMask, updateFooterStatus: false);
-
-        if (_embeddedPointerMask == 0)
-        {
-            try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0); }
-            catch { }
-        }
     }
 
     private async void OnEmbeddedViewportPointerCaptureLost(object sender, PointerRoutedEventArgs e)
@@ -1952,11 +2062,18 @@ public sealed partial class MainWindow : Window
         _embeddedPointerMask = 0;
         if (_embeddedVncClient is null || !_embeddedVncClient.IsConnected)
         {
+            _embeddedGuestPointerMask = 0;
             return;
         }
 
-        try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0); }
-        catch { }
+        try
+        {
+            await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, 0);
+            _embeddedGuestPointerMask = 0;
+        }
+        catch
+        {
+        }
     }
 
     // Issue #45: RFB wheel buttons 4/5 are bits 3/4 of the pointer mask.
@@ -2030,12 +2147,26 @@ public sealed partial class MainWindow : Window
             scalingMode);
         if (mapped is null)
         {
-            // Release over a letterbox bar: the guest must still learn which
-            // button was released, at the last valid coordinate.
-            if (mask != 0)
+            // Never send presses or movement for a pointer that is over a
+            // letterbox bar: the coordinates would be outside the guest's
+            // framebuffer. Releases of buttons the guest already knows about
+            // must still be delivered at the last valid coordinate, including
+            // partial releases while another button stays held.
+            var releasedMask = (byte)(_embeddedGuestPointerMask & ~mask);
+            if (releasedMask != 0)
             {
-                try { await _embeddedVncClient.SendPointerEventAsync(_lastEmbeddedGuestX, _lastEmbeddedGuestY, mask); }
-                catch { }
+                var newGuestMask = (byte)(_embeddedGuestPointerMask & mask);
+                try
+                {
+                    await _embeddedVncClient.SendPointerEventAsync(
+                        _lastEmbeddedGuestX,
+                        _lastEmbeddedGuestY,
+                        newGuestMask);
+                    _embeddedGuestPointerMask = newGuestMask;
+                }
+                catch
+                {
+                }
             }
 
             return;
@@ -2052,6 +2183,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _embeddedVncClient.SendPointerEventAsync(gx, gy, mask);
+            _embeddedGuestPointerMask = mask;
         }
         catch
         {
@@ -2280,10 +2412,13 @@ public sealed partial class MainWindow : Window
         // files, not only the config-stored parent path.
         try
         {
+            var runtimeQemuImg = _viewModel.RuntimeInfo.QemuImgPath;
             await CloneManager.EnsureNoDependentLinkedClonesAsync(
                 card.Vm,
                 _viewModel.AllVms.Select(c => c.Vm).ToList(),
-                "delete");
+                "delete",
+                string.IsNullOrWhiteSpace(runtimeQemuImg) ? null : new QemuImgClient(runtimeQemuImg),
+                CancellationToken.None);
         }
         catch (InvalidOperationException ex)
         {
@@ -2347,7 +2482,12 @@ public sealed partial class MainWindow : Window
 
         var rec = IsoClassifier.ClassifyIso(isoPath);
         WizardIsoRecognitionText.Text = rec.Explanation;
-        if (rec.IsRecognized && rec.MatchedPresetId is not null)
+        // Low-confidence guesses must not replace the user's preset: the
+        // architecture inference is uncorroborated there (e.g. a PowerPC macOS
+        // ISO defaulting to the x86_64 preset).
+        if (rec.IsRecognized &&
+            rec.Confidence == IsoRecognitionConfidence.High &&
+            rec.MatchedPresetId is not null)
         {
             var matched = GuestPresetCatalog.GetByIdOrDefault(rec.MatchedPresetId);
             WizardPresetCombo.SelectedItem = matched;
@@ -2968,6 +3108,7 @@ public sealed partial class MainWindow : Window
             Directory.CreateDirectory(cacheDir);
 
             var uri = new Uri(entry.OfficialSourceUrl);
+            EnsureTrustedDownloadUri(uri);
             var fileName = Path.GetFileName(uri.LocalPath);
             if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))
             {
@@ -2975,6 +3116,12 @@ public sealed partial class MainWindow : Window
             }
 
             var isoPath = Path.Combine(cacheDir, fileName);
+            if (File.Exists(isoPath) && !IsUsableCachedIso(isoPath, entry))
+            {
+                // Truncated or unverifiable cache entry: fetch it again.
+                try { File.Delete(isoPath); } catch { }
+            }
+
             if (!File.Exists(isoPath) || new FileInfo(isoPath).Length == 0)
             {
                 tmpPath = isoPath + ".tmp";
@@ -2988,19 +3135,36 @@ public sealed partial class MainWindow : Window
 
                 using var response = await SharedIsoDownloadHttpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
                 response.EnsureSuccessStatusCode();
+                EnsureTrustedDownloadUri(response.RequestMessage?.RequestUri ?? uri);
 
-                var totalBytes = response.Content.Headers.ContentLength ?? entry.ApproximateSizeBytes;
+                var expectedLength = response.Content.Headers.ContentLength;
+                if (expectedLength is > MaxIsoDownloadBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to download {entry.Name}: the server reports {expectedLength} bytes, above the {MaxIsoDownloadBytes / (1024 * 1024 * 1024)} GiB limit.");
+                }
+
+                var totalBytes = expectedLength ?? entry.ApproximateSizeBytes;
+                string actualHash;
+                using var downloadCts = new CancellationTokenSource(IsoDownloadTimeout);
                 await using (var remoteStream = await response.Content.ReadAsStreamAsync())
                 await using (var fileStream = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                 {
+                    using var sha256 = SHA256.Create();
                     var buffer = new byte[81920];
                     long downloaded = 0;
                     var lastReportUtc = DateTimeOffset.MinValue;
                     int read;
-                    while ((read = await remoteStream.ReadAsync(buffer)) > 0)
+                    while ((read = await remoteStream.ReadAsync(buffer, downloadCts.Token)) > 0)
                     {
-                        await fileStream.WriteAsync(buffer.AsMemory(0, read));
+                        await fileStream.WriteAsync(buffer.AsMemory(0, read), downloadCts.Token);
+                        sha256.TransformBlock(buffer, 0, read, null, 0);
                         downloaded += read;
+                        if (downloaded > MaxIsoDownloadBytes)
+                        {
+                            throw new InvalidOperationException(
+                                $"Refusing to keep downloading {entry.Name}: the file exceeded the {MaxIsoDownloadBytes / (1024 * 1024 * 1024)} GiB limit.");
+                        }
 
                         var now = DateTimeOffset.UtcNow;
                         if ((now - lastReportUtc).TotalMilliseconds >= 200)
@@ -3023,7 +3187,30 @@ public sealed partial class MainWindow : Window
                             }
                         }
                     }
-                    await fileStream.FlushAsync();
+
+                    sha256.TransformFinalBlock([], 0, 0);
+                    actualHash = Convert.ToHexString(sha256.Hash!);
+
+                    if (expectedLength is { } expected && downloaded != expected)
+                    {
+                        throw new InvalidDataException(
+                            $"Download of {entry.Name} was truncated: received {downloaded} of {expected} bytes.");
+                    }
+
+                    await fileStream.FlushAsync(downloadCts.Token);
+                }
+
+                if (!string.IsNullOrWhiteSpace(entry.Sha256Checksum) &&
+                    !string.Equals(actualHash, entry.Sha256Checksum, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"SHA-256 mismatch for {entry.Name}: the downloaded file does not match the official checksum and was discarded.");
+                }
+
+                if (!LooksLikeIso9660(tmpPath))
+                {
+                    throw new InvalidDataException(
+                        $"The downloaded file for {entry.Name} is not a valid ISO 9660 image and was discarded.");
                 }
 
                 File.Move(tmpPath, isoPath, overwrite: true);
@@ -3290,16 +3477,21 @@ public sealed partial class MainWindow : Window
                 {
                     try
                     {
-                        await _viewModel.VmStore.MoveVmDirectoryAsync(card.Vm, normalizedNew);
-                        movedVms.Add(card.Vm);
+                        // Reload from disk: moving a base VM rewrites dependent
+                        // clone configs, so the in-memory card may be stale and
+                        // would otherwise save an old backing path again.
+                        var freshVm = await _viewModel.VmStore.LoadAsync(card.Vm.DirectoryPath!);
+                        await _viewModel.VmStore.MoveVmDirectoryAsync(freshVm, normalizedNew);
+                        movedVms.Add(freshVm);
                     }
                     catch (Exception ex)
                     {
-                        foreach (var moved in movedVms)
+                        // Roll back in reverse order (dependents before bases).
+                        for (var m = movedVms.Count - 1; m >= 0; m--)
                         {
                             try
                             {
-                                await _viewModel.VmStore.MoveVmDirectoryAsync(moved, normalizedPrevious);
+                                await _viewModel.VmStore.MoveVmDirectoryAsync(movedVms[m], normalizedPrevious);
                             }
                             catch
                             {

@@ -350,8 +350,9 @@ public sealed class RfbVncClient : IAsyncDisposable
             msg[0] = 6; // ClientCutText
             BinaryPrimitives.WriteUInt32BigEndian(msg.AsSpan(4, 4), (uint)bytes.Length);
             bytes.CopyTo(msg.AsSpan(8));
-            await SendBytesAsync(msg, cancellationToken).ConfigureAwait(false);
-            return true;
+            // Only a confirmed write counts as sent: the caller must retry
+            // after a reconnect instead of suppressing the same text forever.
+            return await SendBytesAsync(msg, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -912,17 +913,26 @@ public sealed class RfbVncClient : IAsyncDisposable
         }
     }
 
-    private async Task SendBytesAsync(byte[] data, CancellationToken cancellationToken)
+    private async Task<bool> SendBytesAsync(byte[] data, CancellationToken cancellationToken)
     {
         if (_stream is null)
         {
-            return;
+            return false;
         }
 
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+            // The receive loop clears _stream on disconnect; re-check under the
+            // lock so a caller never reports success for bytes nobody wrote.
+            var stream = _stream;
+            if (stream is null)
+            {
+                return false;
+            }
+
+            await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         finally
         {

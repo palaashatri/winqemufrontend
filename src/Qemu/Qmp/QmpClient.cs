@@ -47,6 +47,7 @@ public sealed class QmpClient : IAsyncDisposable
     private int _connectedGeneration;
     private int _generation;
     private int _negotiatedGeneration;
+    private readonly Lock _negotiationSync = new();
     private int _disposedFlag;
 
     public QmpGreeting? Greeting { get; private set; }
@@ -211,14 +212,22 @@ public sealed class QmpClient : IAsyncDisposable
             // 2. Negotiate capabilities
             await ExecuteAsync("qmp_capabilities", arguments: null, timeout: TimeSpan.FromSeconds(5), cancellationToken)
                 .ConfigureAwait(false);
-            if (Volatile.Read(ref _connectedGeneration) != generation)
-            {
-                // The read loop already observed EOF and cleared the connection;
-                // reporting success here would hand out a dead client.
-                throw new InvalidOperationException("QMP server closed the connection during capability negotiation.");
-            }
 
-            Volatile.Write(ref _negotiatedGeneration, generation);
+            // Publish negotiation under the same lock the read loop uses to
+            // decide whether to report the disconnect. If EOF won, fail the
+            // connect; if publication wins, the read loop delivers the
+            // Disconnected event instead of suppressing it.
+            lock (_negotiationSync)
+            {
+                if (Volatile.Read(ref _connectedGeneration) != generation)
+                {
+                    // The read loop already observed EOF and cleared the
+                    // connection; reporting success would hand out a dead client.
+                    throw new InvalidOperationException("QMP server closed the connection during capability negotiation.");
+                }
+
+                Volatile.Write(ref _negotiatedGeneration, generation);
+            }
         }
         catch
         {
@@ -679,7 +688,13 @@ public sealed class QmpClient : IAsyncDisposable
                 var fault = disconnectReason ?? new IOException("QMP client disconnected.");
                 FaultPendingRequests(fault);
 
-                if (generation == Volatile.Read(ref _negotiatedGeneration))
+                bool negotiated;
+                lock (_negotiationSync)
+                {
+                    negotiated = generation == Volatile.Read(ref _negotiatedGeneration);
+                }
+
+                if (negotiated)
                 {
                     try
                     {

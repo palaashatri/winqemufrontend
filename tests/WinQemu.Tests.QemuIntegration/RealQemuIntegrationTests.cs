@@ -457,4 +457,48 @@ public sealed class RealQemuIntegrationTests
             try { Directory.Delete(testRoot, recursive: true); } catch { }
         }
     }
+
+    // Review: the portable-package round-trip for a real qcow2 disk needs
+    // qemu-img coverage, because export fails closed when an image cannot be
+    // verified as standalone (the unit test covers the raw-disk path instead).
+    [RequiresQemuFact(requireX86_64: false, requireQemuImg: true)]
+    public async Task RealQemu_PortablePackage_Qcow2ExportAndImportRoundTripsTest()
+    {
+        var runtime = QemuRuntimeLocator.Discover();
+        Assert.False(string.IsNullOrWhiteSpace(runtime.QemuImgPath));
+
+        var testRoot = Path.Combine(Path.GetTempPath(), $"winqemu-qvm-qcow2-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(testRoot);
+
+        try
+        {
+            var vmDir = Path.Combine(testRoot, "SourceVm");
+            var libDir = Path.Combine(testRoot, "ImportedLib");
+            var qvmFile = Path.Combine(testRoot, "Exported.qvm");
+            VmDirectoryLayout.EnsureStructure(vmDir);
+
+            var preset = GuestPresetCatalog.GetByIdOrDefault("ubuntu");
+            var vm = GuestPresetCatalog.CreateVmFromPreset(preset, "Portable Qcow2", vmDir, null, 256, 1, 1);
+            vm.Storage[0].Format = "qcow2";
+
+            var qemuImg = new QemuImgClient(runtime.QemuImgPath);
+            await qemuImg.CreateDiskAsync(vm.Storage[0].Path, 64L * 1024 * 1024, "qcow2");
+
+            var store = new VmConfigurationStore { QemuImgPathOverride = runtime.QemuImgPath };
+            await store.SaveAsync(vm, vmDir);
+
+            await store.ExportPortablePackageAsync(vm, qvmFile);
+            Assert.True(File.Exists(qvmFile));
+
+            var imported = await store.ImportPortablePackageAsync(qvmFile, libDir);
+            Assert.Equal("Portable Qcow2", imported.Identity.Name);
+            Assert.True(File.Exists(imported.Storage[0].Path));
+            var importedInspection = await qemuImg.InspectAsync(imported.Storage[0].Path);
+            Assert.Equal("QCOW2", importedInspection.Format);
+        }
+        finally
+        {
+            try { Directory.Delete(testRoot, recursive: true); } catch { }
+        }
+    }
 }

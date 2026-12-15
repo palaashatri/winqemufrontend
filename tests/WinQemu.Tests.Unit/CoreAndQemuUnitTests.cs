@@ -198,6 +198,44 @@ public sealed class CoreAndQemuUnitTests
     }
 
     [Fact]
+    public void Iso9660Builder_SizesDirectoriesInWriteOrderAndSuffixesJolietNames()
+    {
+        var tempIso = Path.Combine(Path.GetTempPath(), $"winqemu-iso-layout-{Guid.NewGuid():N}.iso");
+        try
+        {
+            // A short name that sorts first forces re-padding after the long
+            // records: sizing in input order would under-estimate the extent.
+            var files = new List<IsoFileEntry>();
+            for (var i = 0; i < 18; i++)
+            {
+                files.Add(new IsoFileEntry(
+                    new string((char)('b' + i), 60) + $"{i:D2}",
+                    [(byte)i, 2, 3]));
+            }
+            files.Add(new IsoFileEntry("aaa-6", [9]));
+
+            Iso9660Builder.CreateDataIso(tempIso, "LAYOUT_TEST", files);
+
+            Assert.True(File.Exists(tempIso));
+            var bytes = File.ReadAllBytes(tempIso);
+            Assert.Equal(0, bytes.Length % 2048);
+
+            // Joliet file identifiers carry the ECMA-119 version suffix.
+            var jolietName = Encoding.BigEndianUnicode.GetBytes("aaa-6;1");
+            Assert.True(
+                bytes.AsSpan().IndexOf(jolietName) >= 0,
+                "Joliet identifier does not include the ;1 version suffix.");
+        }
+        finally
+        {
+            if (File.Exists(tempIso))
+            {
+                File.Delete(tempIso);
+            }
+        }
+    }
+
+    [Fact]
     public void ResourceRecommender_LeavesHeadroomForWindowsAndWarnsOnOvercommit()
     {
         var preset = GuestPresetCatalog.GetByIdOrDefault("windows-11");
@@ -357,6 +395,10 @@ public sealed class CoreAndQemuUnitTests
             var preset = GuestPresetCatalog.GetByIdOrDefault("ubuntu");
             var vm = GuestPresetCatalog.CreateVmFromPreset(preset, "Portable Ubuntu", srcDir);
             VmDirectoryLayout.EnsureStructure(srcDir);
+            // A raw disk needs no qcow2 inspection, so this round-trip test runs
+            // without qemu-img; the qcow2 path is covered by the real-QEMU suite.
+            vm.Storage[0].Format = "raw";
+            vm.Storage[0].Path = Path.Combine(srcDir, "disks", "system.raw");
             await File.WriteAllBytesAsync(vm.Storage[0].Path, new byte[4096]);
             await store.SaveAsync(vm, srcDir);
 
@@ -818,6 +860,59 @@ public sealed class CoreAndQemuUnitTests
             capabilities: null, isWhpxWorking: false, endpoints: endpoints));
     }
 
+    // Review: raw arguments must not expose QMP or another service socket on
+    // the LAN, including the implicit 0.0.0.0 bind of an omitted host, while
+    // repeatable local channels stay valid.
+    [Fact]
+    public void CommandBuilder_RejectsLanExposedRawSocketAndAllowsLoopbackChannel()
+    {
+        var endpoints = new QemuRuntimeEndpoints(45130, 5933, null, null, null);
+
+        VirtualMachine VmWithArgs(params string[] args)
+        {
+            var vm = GuestPresetCatalog.CreateVmFromPreset(
+                GuestPresetCatalog.GetByIdOrDefault("ubuntu-desktop"), "Raw Socket VM", @"C:\VMs\RawSocket");
+            vm.AdvancedQemuArgs.AddRange(args);
+            return vm;
+        }
+
+        // An omitted host on a listening socket means 0.0.0.0, and
+        // -object monitor-qmp attaches QMP to it.
+        var lanVm = VmWithArgs(
+            "-chardev", "socket,id=extra,port=4444,server=on,wait=off",
+            "-object", "monitor-qmp,id=extramon,chardev=extra");
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            lanVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+
+        var wildcardVm = VmWithArgs("-chardev", "socket,id=extra,host=0.0.0.0,port=4444,server=on");
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            wildcardVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+
+        var tcpMonitorVm = VmWithArgs("-monitor", "tcp::4444,server=on,wait=off");
+        Assert.Throws<ArgumentException>(() => QemuCommandBuilder.Build(
+            tcpMonitorVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints));
+
+        // A repeatable loopback socket plus monitor channel stays valid.
+        var localVm = VmWithArgs(
+            "-chardev", "socket,id=extra,host=127.0.0.1,port=4444,server=on,wait=off",
+            "-object", "monitor-qmp,id=extramon,chardev=extra");
+        var spec = QemuCommandBuilder.Build(
+            localVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints);
+        Assert.Contains("monitor-qmp,id=extramon,chardev=extra", spec.ArgumentList);
+
+        // A non-socket chardev monitor (a named pipe) is local as well.
+        var pipeVm = VmWithArgs(
+            "-chardev", @"pipe,id=hp,path=\\.\pipe\winqemu-extra",
+            "-mon", "chardev=hp,mode=control");
+        _ = QemuCommandBuilder.Build(
+            pipeVm, @"C:\qemu\qemu-system-x86_64.exe",
+            capabilities: null, isWhpxWorking: false, endpoints: endpoints);
+    }
+
     [Fact]
     public void CommandBuilder_NormalizesWildcardAndLanHostBindAddressesToLoopback()
     {
@@ -928,8 +1023,9 @@ public sealed class CoreAndQemuUnitTests
             var qemuImg = new QemuImgClient(@"C:\qemu\qemu-img.exe");
 
             // Must be the missing-disk guard, not a downstream qemu-img error.
-            await Assert.ThrowsAsync<InvalidOperationException>(() => cloneManager.CloneVmAsync(
+            var missingDiskEx = await Assert.ThrowsAsync<InvalidOperationException>(() => cloneManager.CloneVmAsync(
                 sourceVm, "Clone Missing Disk", VmCloneKind.FullClone, Path.Combine(tempRoot, "Lib"), qemuImg));
+            Assert.Contains("file is missing", missingDiskEx.Message, StringComparison.OrdinalIgnoreCase);
             var libraryDir = Path.Combine(tempRoot, "Lib");
             Assert.True(
                 !Directory.Exists(libraryDir) || Directory.GetDirectories(libraryDir).Length == 0,

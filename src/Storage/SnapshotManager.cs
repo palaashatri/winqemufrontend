@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using WinQemu.Core.Configuration;
@@ -15,6 +16,28 @@ namespace WinQemu.Storage;
 /// </summary>
 public sealed class SnapshotManager
 {
+    // Serializes mutating snapshot operations per VM: two UI actions that
+    // interleave disk writes would otherwise leave the catalog describing a
+    // state that no disk actually has.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> OperationGates = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class OperationLease(SemaphoreSlim gate) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            gate.Release();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private static async Task<OperationLease> AcquireOperationAsync(VirtualMachine vm, CancellationToken cancellationToken)
+    {
+        var key = !string.IsNullOrWhiteSpace(vm.DirectoryPath) ? vm.DirectoryPath : vm.Identity.Id;
+        var gate = OperationGates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new OperationLease(gate);
+    }
+
     public async Task<VmSnapshotCatalog> LoadCatalogAsync(
         VirtualMachine vm,
         QemuImgClient? qemuImg = null,
@@ -48,33 +71,60 @@ public sealed class SnapshotManager
 
         // Reconcile against actual qcow2 disk snapshots when qemu-img is available and VM is offline
         var addedImportedSnapshots = false;
-        var primaryDisk = vm.Storage.FirstOrDefault(d => d.Media == "disk" && d.Format.Equals("qcow2", StringComparison.OrdinalIgnoreCase));
+        var qcow2Disks = GetQcow2Disks(vm);
+        var primaryDisk = qcow2Disks.FirstOrDefault();
         if (qemuImg is not null && primaryDisk is not null && File.Exists(primaryDisk.Path))
         {
             try
             {
-                var inspection = await qemuImg.InspectAsync(primaryDisk.Path, cancellationToken).ConfigureAwait(false);
-                foreach (var diskSnap in inspection.Snapshots)
+                // Inspect every qcow2 disk: a tag present on only some disks is
+                // the residue of a failed multi-disk creation (or a legacy
+                // primary-only snapshot). Importing it would offer a restore
+                // that mixes disk states, so only the intersection is imported.
+                var inspections = new List<DiskImageInspection>();
+                foreach (var disk in qcow2Disks)
                 {
-                    if (!IsValidSnapshotTag(diskSnap.Name))
+                    if (!File.Exists(disk.Path))
                     {
-                        continue;
+                        inspections.Clear();
+                        break;
                     }
 
-                    if (!catalog.Snapshots.Any(s => string.Equals(s.Tag, diskSnap.Name, StringComparison.Ordinal)))
+                    inspections.Add(await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false));
+                }
+
+                if (inspections.Count == qcow2Disks.Count)
+                {
+                    var commonTags = new HashSet<string>(
+                        inspections[0].Snapshots.Select(s => s.Name),
+                        StringComparer.Ordinal);
+                    foreach (var inspection in inspections.Skip(1))
                     {
-                        var stableId = $"qcow2_{diskSnap.Name}";
-                        catalog.Snapshots.Add(new VmSnapshotRecord
+                        commonTags.IntersectWith(inspection.Snapshots.Select(s => s.Name));
+                    }
+
+                    foreach (var diskSnap in inspections[0].Snapshots.Where(s => commonTags.Contains(s.Name)))
+                    {
+                        if (!IsValidSnapshotTag(diskSnap.Name))
                         {
-                            Id = stableId,
-                            Tag = diskSnap.Name,
-                            DisplayName = diskSnap.Name,
-                            Description = "Imported from QCOW2 snapshot table",
-                            CreatedAtUtc = diskSnap.CreatedAtUtc,
-                            VmStateSizeBytes = diskSnap.VmStateSizeBytes,
-                            IncludesRamState = diskSnap.VmStateSizeBytes > 0
-                        });
-                        addedImportedSnapshots = true;
+                            continue;
+                        }
+
+                        if (!catalog.Snapshots.Any(s => string.Equals(s.Tag, diskSnap.Name, StringComparison.Ordinal)))
+                        {
+                            var stableId = $"qcow2_{diskSnap.Name}";
+                            catalog.Snapshots.Add(new VmSnapshotRecord
+                            {
+                                Id = stableId,
+                                Tag = diskSnap.Name,
+                                DisplayName = diskSnap.Name,
+                                Description = "Imported from QCOW2 snapshot table",
+                                CreatedAtUtc = diskSnap.CreatedAtUtc,
+                                VmStateSizeBytes = diskSnap.VmStateSizeBytes,
+                                IncludesRamState = diskSnap.VmStateSizeBytes > 0
+                            });
+                            addedImportedSnapshots = true;
+                        }
                     }
                 }
             }
@@ -107,6 +157,8 @@ public sealed class SnapshotManager
         ArgumentNullException.ThrowIfNull(vm);
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
         ArgumentNullException.ThrowIfNull(qemuImg);
+
+        await using var operationLease = await AcquireOperationAsync(vm, cancellationToken).ConfigureAwait(false);
 
         await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
 
@@ -180,14 +232,46 @@ public sealed class SnapshotManager
         else
         {
             // Offline disk snapshot via qemu-img snapshot -c on every qcow2 disk (issue #14)
-            foreach (var disk in qcow2Disks)
+            var createdOn = new List<VmStorageDevice>();
+            try
             {
-                await qemuImg.CreateSnapshotAsync(disk.Path, tag, cancellationToken).ConfigureAwait(false);
-                var verify = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
-                if (!verify.Snapshots.Any(s => string.Equals(s.Name, tag, StringComparison.Ordinal)))
+                foreach (var disk in qcow2Disks)
                 {
-                    throw new InvalidOperationException("QCOW2 image did not confirm creation of the snapshot.");
+                    await qemuImg.CreateSnapshotAsync(disk.Path, tag, cancellationToken).ConfigureAwait(false);
+                    createdOn.Add(disk);
+                    var verify = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
+                    if (!verify.Snapshots.Any(s => string.Equals(s.Name, tag, StringComparison.Ordinal)))
+                    {
+                        throw new InvalidOperationException("QCOW2 image did not confirm creation of the snapshot.");
+                    }
                 }
+            }
+            catch (Exception creationFailure)
+            {
+                // Remove the partial tag from every disk it reached: a later
+                // catalog reconciliation would otherwise import a snapshot that
+                // covers only some disks.
+                var cleanupFailures = new List<string>();
+                foreach (var disk in createdOn)
+                {
+                    try
+                    {
+                        await qemuImg.DeleteSnapshotAsync(disk.Path, tag, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception cleanupEx)
+                    {
+                        cleanupFailures.Add($"'{disk.Name}' ({disk.Path}): {cleanupEx.Message}");
+                    }
+                }
+
+                if (cleanupFailures.Count > 0)
+                {
+                    throw new AggregateException(
+                        $"Snapshot creation failed and the partial tag '{tag}' could not be removed. Delete it manually with qemu-img before retrying.",
+                        [creationFailure, .. cleanupFailures.Select(f => new InvalidOperationException(f))]);
+                }
+
+                throw;
             }
         }
 
@@ -225,6 +309,8 @@ public sealed class SnapshotManager
         ArgumentNullException.ThrowIfNull(vm);
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotId);
         ArgumentNullException.ThrowIfNull(qemuImg);
+
+        await using var operationLease = await AcquireOperationAsync(vm, cancellationToken).ConfigureAwait(false);
 
         await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
 
@@ -301,6 +387,8 @@ public sealed class SnapshotManager
         ArgumentNullException.ThrowIfNull(vm);
         ArgumentException.ThrowIfNullOrWhiteSpace(newDisplayName);
 
+        await using var operationLease = await AcquireOperationAsync(vm, cancellationToken).ConfigureAwait(false);
+
         var catalog = await LoadCatalogAsync(vm, null, cancellationToken).ConfigureAwait(false);
         var record = catalog.Snapshots.FirstOrDefault(s => string.Equals(s.Id, snapshotId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Snapshot '{snapshotId}' was not found.");
@@ -324,6 +412,8 @@ public sealed class SnapshotManager
     {
         ArgumentNullException.ThrowIfNull(vm);
         ArgumentNullException.ThrowIfNull(qemuImg);
+
+        await using var operationLease = await AcquireOperationAsync(vm, cancellationToken).ConfigureAwait(false);
 
         await EnsureNotLockedWithoutLiveSessionAsync(vm, activeSession, cancellationToken).ConfigureAwait(false);
 
@@ -358,8 +448,25 @@ public sealed class SnapshotManager
         }
         else
         {
-            foreach (var disk in qcow2Disks.Where(d => File.Exists(d.Path)))
+            foreach (var disk in qcow2Disks)
             {
+                if (!File.Exists(disk.Path))
+                {
+                    // Never silently skip a participant and then drop the
+                    // catalog record: the snapshot would still exist on that
+                    // disk with no way to reach it.
+                    throw new InvalidOperationException(
+                        $"Cannot delete snapshot '{record.DisplayName}': disk '{disk.Name}' image '{disk.Path}' is missing. Reattach it before deleting the snapshot.");
+                }
+
+                var inspection = await qemuImg.InspectAsync(disk.Path, cancellationToken).ConfigureAwait(false);
+                if (!inspection.Snapshots.Any(s => string.Equals(s.Name, record.Tag, StringComparison.Ordinal)))
+                {
+                    // An earlier attempt already deleted this participant:
+                    // treat an absent tag as deleted so deletion is resumable.
+                    continue;
+                }
+
                 await qemuImg.DeleteSnapshotAsync(disk.Path, record.Tag, cancellationToken).ConfigureAwait(false);
             }
         }

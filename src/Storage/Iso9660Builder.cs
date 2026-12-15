@@ -82,7 +82,7 @@ public static class Iso9660Builder
             primarySystemUse.Add(systemUse);
             primaryRecordLengths.Add(primaryRecLen);
 
-            var jolietIdBytes = Encoding.BigEndianUnicode.GetBytes(clean);
+            var jolietIdBytes = Encoding.BigEndianUnicode.GetBytes(FormatIsoFileName(clean));
             // ECMA-119 Joliet file identifier limit is 128 bytes (64 UCS-2
             // characters) -- separate from the directory-record limit.
             if (jolietIdBytes.Length > 128)
@@ -110,23 +110,41 @@ public static class Iso9660Builder
         // both are present.
         // RRIP requires a PX (POSIX attributes) entry in every record once
         // Rock Ridge is advertised; SP/ER on the root identify the extension.
+        // SUSP requires SP at the very start of the root System Use field:
+        // libarchive disables Rock Ridge parsing when it is not there.
         var rootPx = BuildPxSystemUse(isDirectory: true);
         byte[] rootSystemUse =
         [
-            .. rootPx,
             (byte)'S', (byte)'P', 7, 1, 0xBE, 0xEF, 0x00,
+            .. rootPx,
             (byte)'E', (byte)'R', 18, 1, 10, 0, 0, 1,
             (byte)'R', (byte)'R', (byte)'I', (byte)'P', (byte)'_',
             (byte)'1', (byte)'9', (byte)'9', (byte)'1', (byte)'A'
         ];
-        var primaryDotRecordLength = DirectoryRecordLength(1, rootSystemUse.Length);
-        var dotRecordLength = DirectoryRecordLength(1, rootPx.Length);
+
+        // One ordered record list per directory, shared by sizing and writing:
+        // sorting by identifier can change sector padding, so sizing the
+        // unsorted input order can underestimate the written extent.
+        var primaryOrderedIndexes = Enumerable.Range(0, files.Count)
+            .OrderBy(i => primaryIds[i], ByteArrayComparer.Instance)
+            .ToList();
+        var jolietOrderedIndexes = Enumerable.Range(0, files.Count)
+            .OrderBy(i => jolietIds[i], ByteArrayComparer.Instance)
+            .ToList();
 
         var primaryDirBytes = ComputeDirectoryBytes(
-            [primaryDotRecordLength, dotRecordLength, .. primaryRecordLengths]);
+        [
+            DirectoryRecordLength(1, rootSystemUse.Length), // "."
+            DirectoryRecordLength(1, rootPx.Length),       // ".."
+            .. primaryOrderedIndexes.Select(i => primaryRecordLengths[i])
+        ]);
         var primaryDirSectors = Math.Max(1, (primaryDirBytes + SectorSize - 1) / SectorSize);
         var jolietDirBytes = ComputeDirectoryBytes(
-            [dotRecordLength, dotRecordLength, .. jolietRecordLengths]);
+        [
+            DirectoryRecordLength(1, 0), // "."
+            DirectoryRecordLength(1, 0), // ".."
+            .. jolietOrderedIndexes.Select(i => jolietRecordLengths[i])
+        ]);
         var jolietDirSectors = Math.Max(1, (jolietDirBytes + SectorSize - 1) / SectorSize);
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputIsoPath))!);
@@ -181,13 +199,14 @@ public static class Iso9660Builder
         var image = new byte[totalSectors * SectorSize];
 
         // 1. Write Primary Root Directory Extent. Records must be ordered by
-        // identifier (ECMA-119 9.3); order of file extents is independent.
+        // identifier (ECMA-119 9.3); the same ordered list was used for sizing
+        // above, so the extent can never be too small.
         var primarySpecs = new List<DirectoryRecordSpec>
         {
             new([0x00], rootDirSector, primaryDirSectors * SectorSize, true, rootSystemUse),
             new([0x01], rootDirSector, primaryDirSectors * SectorSize, true, rootPx)
         };
-        foreach (var i in Enumerable.Range(0, files.Count).OrderBy(i => primaryIds[i], ByteArrayComparer.Instance))
+        foreach (var i in primaryOrderedIndexes)
         {
             primarySpecs.Add(new DirectoryRecordSpec(
                 primaryIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, primarySystemUse[i]));
@@ -205,7 +224,7 @@ public static class Iso9660Builder
         };
         // Joliet directory records are likewise ordered by identifier: a
         // cloud-init seed passing user-data before meta-data was out of order.
-        foreach (var i in Enumerable.Range(0, files.Count).OrderBy(i => jolietIds[i], ByteArrayComparer.Instance))
+        foreach (var i in jolietOrderedIndexes)
         {
             jolietSpecs.Add(new DirectoryRecordSpec(
                 jolietIds[i], fileLocations[i].StartSector, files[i].Content.Length, false, []));

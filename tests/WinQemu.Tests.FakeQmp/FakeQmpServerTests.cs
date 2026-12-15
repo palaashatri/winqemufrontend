@@ -25,6 +25,7 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
 
     public int Port { get; }
     public Func<JsonObject, StreamWriter, Task>? CustomCommandHandler { get; set; }
+    public System.Collections.Concurrent.ConcurrentQueue<string> ReceivedCommands { get; } = new();
 
     /// <summary>When true, the greeting and the default query-status response are each written as two TCP chunks with a delay between them (issue #47 split-frame case).</summary>
     public bool SplitFrames { get; set; }
@@ -106,6 +107,7 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
 
                 var cmd = req["execute"]?.GetValue<string>() ?? string.Empty;
                 var id = req["id"]?.GetValue<string>();
+                ReceivedCommands.Enqueue(cmd);
 
                 if (cmd == "qmp_capabilities")
                 {
@@ -368,12 +370,31 @@ public sealed class FakeQmpServerTests
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         // Bound the await itself: if the client never settles, the test must
         // fail at the test deadline instead of hanging the run.
-        await Assert.ThrowsAnyAsync<TimeoutException>(() =>
+        var connectEx = await Assert.ThrowsAnyAsync<TimeoutException>(() =>
                 client.ConnectTcpLoopbackAsync(server.Port, TimeSpan.FromSeconds(3)))
             .WaitAsync(TimeSpan.FromSeconds(20));
         stopwatch.Stop();
 
+        // Distinguish the client's own connect timeout from the test deadline.
+        Assert.Contains("Timed out connecting", connectEx.Message, StringComparison.OrdinalIgnoreCase);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15),
             $"Capabilities-failure connect took {stopwatch.Elapsed}; expected a bounded failure under 15s.");
+
+        // The failure must come from the unanswered negotiation, not from an
+        // unrelated connection error: the server saw qmp_capabilities.
+        var sawCapabilities = false;
+        var capabilitiesDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+        while (DateTimeOffset.UtcNow < capabilitiesDeadline)
+        {
+            if (server.ReceivedCommands.Contains("qmp_capabilities"))
+            {
+                sawCapabilities = true;
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.True(sawCapabilities, "The fake server never received qmp_capabilities; this was not a negotiation timeout.");
     }
 }

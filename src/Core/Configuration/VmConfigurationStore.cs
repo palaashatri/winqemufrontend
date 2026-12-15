@@ -207,36 +207,7 @@ public sealed class VmConfigurationStore
                 // Quarantine the unreadable config instead of silently swallowing
                 // it, so the VM does not appear deleted (issue #34).
                 skipped.Add(dir);
-                try
-                {
-                    // Keep one backup per failed revision: the original stays in
-                    // place, so every refresh would otherwise copy it again.
-                    var currentBytes = await File.ReadAllBytesAsync(configPath, cancellationToken).ConfigureAwait(false);
-                    var currentHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(currentBytes));
-                    var alreadyPreserved = Directory
-                        .EnumerateFiles(dir, "vm.json.corrupt-*")
-                        .Any(existing =>
-                        {
-                            try
-                            {
-                                var existingHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(existing)));
-                                return string.Equals(existingHash, currentHash, StringComparison.Ordinal);
-                            }
-                            catch
-                            {
-                                return false;
-                            }
-                        });
-
-                    if (!alreadyPreserved)
-                    {
-                        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                        File.Copy(configPath, Path.Combine(dir, $"vm.json.corrupt-{stamp}"), overwrite: false);
-                    }
-                }
-                catch
-                {
-                }
+                await PreserveCorruptConfigurationAsync(dir, configPath, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -244,6 +215,90 @@ public sealed class VmConfigurationStore
             .OrderByDescending(v => v.Metadata.LastStartedAtUtc ?? v.Metadata.CreatedAtUtc)
             .ThenBy(v => v.Identity.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    /// <summary>
+    /// Keeps one bounded backup per corrupt configuration revision. The file is
+    /// never buffered in memory and oversized files are left in the skipped
+    /// list instead of being copied; hashes are streamed so a hostile config
+    /// cannot force a large allocation. Cancellation propagates, while other
+    /// backup failures remain non-fatal (the VM is already in the skipped list).
+    /// </summary>
+    private static async Task PreserveCorruptConfigurationAsync(
+        string vmDirectory,
+        string configPath,
+        CancellationToken cancellationToken)
+    {
+        const long maxPreservedBytes = 10 * 1024 * 1024;
+        try
+        {
+            var configInfo = new FileInfo(configPath);
+            if (!configInfo.Exists || configInfo.Length > maxPreservedBytes)
+            {
+                return;
+            }
+
+            var currentHash = await ComputeFileSha256Async(configPath, cancellationToken).ConfigureAwait(false);
+
+            // Keep one backup per failed revision: the original stays in place,
+            // so every refresh would otherwise copy it again.
+            var alreadyPreserved = false;
+            foreach (var existing in Directory.EnumerateFiles(vmDirectory, "vm.json.corrupt-*"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    if (!IsUnderDirectory(vmDirectory, existing) ||
+                        new FileInfo(existing).Length != configInfo.Length)
+                    {
+                        continue;
+                    }
+
+                    var existingHash = await ComputeFileSha256Async(existing, cancellationToken).ConfigureAwait(false);
+                    if (string.Equals(existingHash, currentHash, StringComparison.Ordinal))
+                    {
+                        alreadyPreserved = true;
+                        break;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
+            }
+
+            if (!alreadyPreserved)
+            {
+                var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+                File.Copy(
+                    configPath,
+                    Path.Combine(vmDirectory, $"vm.json.corrupt-{stamp}-{currentHash[..8]}"),
+                    overwrite: false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+    }
+
+    private static async Task<string> ComputeFileSha256Async(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 81920,
+            useAsync: true);
+        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        return Convert.ToHexString(hash);
     }
 
     public async Task<string> MoveVmDirectoryAsync(
@@ -310,7 +365,7 @@ public sealed class VmConfigurationStore
                     continue;
                 }
 
-                await RebaseOverlayAsync(dependent.OverlayPath, dependent.NewBasePath, cancellationToken).ConfigureAwait(false);
+                await RebaseOverlayAsync(dependent.OverlayPath, dependent.NewBasePath, dependent.BackingFormat, cancellationToken).ConfigureAwait(false);
                 rebasedDependents.Add(dependent);
                 dependent.Disk.ParentBackingFilePath = dependent.NewBasePath;
                 await SaveAsync(dependent.Vm, dependent.Vm.DirectoryPath!, cancellationToken).ConfigureAwait(false);
@@ -318,13 +373,15 @@ public sealed class VmConfigurationStore
 
             return newDir;
         }
-        catch
+        catch (Exception moveFailure)
         {
             // Best-effort rollback: rebase already-rebased dependents back to
-            // their old base, then move the VM directory back. Rollback uses
-            // CancellationToken.None -- the caller's token may have just been
+            // their old base, then move the VM directory back. Rollback uses a
+            // fresh cleanup token -- the caller's token may have just been
             // cancelled, and reusing it would abort the repair halfway and
             // leave a clone header pointing at the destination.
+            var rollbackFailures = new List<Exception>();
+            using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             for (var i = rebasedDependents.Count - 1; i >= 0; i--)
             {
                 var dependent = rebasedDependents[i];
@@ -332,20 +389,28 @@ public sealed class VmConfigurationStore
                 {
                     if (File.Exists(dependent.OverlayPath) && ResolveQemuImgExecutablePath() is not null)
                     {
-                        await RebaseOverlayAsync(dependent.OverlayPath, dependent.OldBasePath, CancellationToken.None).ConfigureAwait(false);
+                        await RebaseOverlayAsync(
+                            dependent.OverlayPath,
+                            dependent.OldBasePath,
+                            dependent.BackingFormat,
+                            cleanupCts.Token).ConfigureAwait(false);
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    rollbackFailures.Add(new InvalidOperationException(
+                        $"Could not rebase linked clone '{dependent.Vm.Identity.Name}' back to '{dependent.OldBasePath}'.", ex));
                 }
 
                 try
                 {
                     dependent.Disk.ParentBackingFilePath = dependent.OriginalParentBackingFilePath;
-                    await SaveAsync(dependent.Vm, dependent.Vm.DirectoryPath!, CancellationToken.None).ConfigureAwait(false);
+                    await SaveAsync(dependent.Vm, dependent.Vm.DirectoryPath!, cleanupCts.Token).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    rollbackFailures.Add(new InvalidOperationException(
+                        $"Could not restore the configuration of linked clone '{dependent.Vm.Identity.Name}'.", ex));
                 }
             }
 
@@ -355,11 +420,20 @@ public sealed class VmConfigurationStore
                 {
                     MoveDirectorySafe(newDir, oldDir);
                     RetargetDirectoryPaths(vm, newDir, oldDir);
-                    try { await SaveAsync(vm, oldDir, cancellationToken).ConfigureAwait(false); } catch { }
+                    await SaveAsync(vm, oldDir, cleanupCts.Token).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    rollbackFailures.Add(new InvalidOperationException(
+                        $"Could not restore VM directory '{oldDir}' after the move failed; its files may still be at '{newDir}'.", ex));
                 }
+            }
+
+            if (rollbackFailures.Count > 0)
+            {
+                throw new AggregateException(
+                    $"Moving VM '{vm.Identity.Name}' failed and the rollback did not fully restore the previous state.",
+                    [moveFailure, .. rollbackFailures]);
             }
 
             throw;
@@ -372,7 +446,8 @@ public sealed class VmConfigurationStore
         string OverlayPath,
         string OldBasePath,
         string NewBasePath,
-        string? OriginalParentBackingFilePath)
+        string? OriginalParentBackingFilePath,
+        string? BackingFormat)
     {
         public bool RequiresRebase =>
             !string.Equals(Path.GetFullPath(NewBasePath), Path.GetFullPath(OldBasePath), StringComparison.OrdinalIgnoreCase);
@@ -467,6 +542,7 @@ public sealed class VmConfigurationStore
                     ? Path.GetFullPath(disk.Path)
                     : Path.GetFullPath(Path.Combine(siblingFull, disk.Path ?? string.Empty));
                 qemuImgPath ??= ResolveQemuImgExecutablePath();
+                var inspectionSucceeded = false;
                 var inspectedBacking = (string?)null;
                 if (qemuImgPath is not null &&
                     !string.Equals(disk.Media, "cdrom", StringComparison.OrdinalIgnoreCase) &&
@@ -474,6 +550,7 @@ public sealed class VmConfigurationStore
                     File.Exists(diskPath))
                 {
                     var inspection = await InspectQemuImgAsync(qemuImgPath, diskPath, cancellationToken).ConfigureAwait(false);
+                    inspectionSucceeded = inspection.Succeeded;
                     if (inspection.Succeeded && !string.IsNullOrWhiteSpace(inspection.BackingFile))
                     {
                         inspectedBacking = Path.IsPathRooted(inspection.BackingFile)
@@ -484,13 +561,31 @@ public sealed class VmConfigurationStore
 
                 // The image header is authoritative: if the config field names one
                 // base but the overlay actually sits on another, a rebase would
-                // silently detach real contents from the recorded parent.
-                if (matchedBase is not null && inspectedBacking is not null &&
-                    !string.Equals(matchedBase, inspectedBacking, StringComparison.OrdinalIgnoreCase))
+                // silently detach real contents from the recorded parent. An
+                // inspection that fails, or reports no backing file, is not a
+                // match either: metadata alone must not schedule a rebase.
+                if (matchedBase is not null && qemuImgPath is not null)
                 {
-                    throw new InvalidOperationException(
-                        $"Cannot move the base VM: linked clone '{siblingVm.Identity.Name}' records backing file '{matchedBase}' " +
-                        $"but its disk '{diskPath}' actually uses '{inspectedBacking}'. Reconcile the configuration before moving.");
+                    if (!inspectionSucceeded)
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot move the base VM: linked clone '{siblingVm.Identity.Name}' records backing file '{matchedBase}' " +
+                            $"but its disk '{diskPath}' could not be inspected with qemu-img. Reconcile the configuration before moving.");
+                    }
+
+                    if (inspectedBacking is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot move the base VM: linked clone '{siblingVm.Identity.Name}' records backing file '{matchedBase}' " +
+                            $"but its disk '{diskPath}' has no backing file. Reconcile the configuration before moving.");
+                    }
+
+                    if (!string.Equals(matchedBase, inspectedBacking, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot move the base VM: linked clone '{siblingVm.Identity.Name}' records backing file '{matchedBase}' " +
+                            $"but its disk '{diskPath}' actually uses '{inspectedBacking}'. Reconcile the configuration before moving.");
+                    }
                 }
 
                 if (matchedBase is null && inspectedBacking is not null && targetDiskPaths.Contains(inspectedBacking))
@@ -505,13 +600,23 @@ public sealed class VmConfigurationStore
 
                 var newBasePath = RetargetPathIfUnderDirectory(matchedBase, oldDir, newDir) ?? matchedBase;
 
+                // Capture the verified backing format before anything moves so
+                // the forward and rollback rebases use the same value even when
+                // the old/new path does not exist yet at rollback time.
+                string? backingFormat = null;
+                if (qemuImgPath is not null && File.Exists(matchedBase))
+                {
+                    backingFormat = await TryGetQemuImgImageFormatAsync(qemuImgPath, matchedBase, cancellationToken).ConfigureAwait(false);
+                }
+
                 results.Add(new DependentRebaseRecord(
                     Vm: siblingVm,
                     Disk: disk,
                     OverlayPath: diskPath,
                     OldBasePath: matchedBase,
                     NewBasePath: newBasePath,
-                    OriginalParentBackingFilePath: disk.ParentBackingFilePath));
+                    OriginalParentBackingFilePath: disk.ParentBackingFilePath,
+                    BackingFormat: backingFormat));
             }
         }
 
@@ -549,12 +654,14 @@ public sealed class VmConfigurationStore
                     "Flatten the disk (full clone / convert) before exporting.");
             }
 
-            if (!string.IsNullOrWhiteSpace(disk.Path) &&
-                (string.Equals(disk.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
-                 disk.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase)))
+            if (!string.IsNullOrWhiteSpace(disk.Path))
             {
                 var diskFull = Path.IsPathRooted(disk.Path) ? Path.GetFullPath(disk.Path) : Path.GetFullPath(Path.Combine(vmDir, disk.Path));
-                if (File.Exists(diskFull))
+                var declaredQcow2 = string.Equals(disk.Format, "qcow2", StringComparison.OrdinalIgnoreCase) ||
+                                    disk.Path.EndsWith(".qcow2", StringComparison.OrdinalIgnoreCase);
+                // Trust content too: a qcow2 image renamed to disk.img with an
+                // empty Format is still opened as qcow2 by the command builder.
+                if ((declaredQcow2 || HasQcow2Magic(diskFull)) && File.Exists(diskFull))
                 {
                     var qemuImgPath = ResolveQemuImgExecutablePath();
                     if (qemuImgPath is null)
@@ -623,6 +730,41 @@ public sealed class VmConfigurationStore
         portableCopy.GuestProfile.InstallerIsoPath = null;
         portableCopy.SharedServices.HostFolderPath = null;
 
+        // Enumerate once and validate against exactly the list the writer
+        // consumes: a disk stored as a reparse point would otherwise be
+        // silently omitted from the package, producing an unopenable VM.
+        var exportFiles = EnumerateFilesWithoutLinks(vmDir)
+            .Select(Path.GetFullPath)
+            .ToList();
+        var exportFileSet = exportFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var disk in vm.Storage)
+        {
+            if (string.IsNullOrWhiteSpace(disk.Path))
+            {
+                continue;
+            }
+
+            var diskFull = Path.IsPathRooted(disk.Path)
+                ? Path.GetFullPath(disk.Path)
+                : Path.GetFullPath(Path.Combine(vmDir, disk.Path));
+            if (!File.Exists(diskFull) || !IsUnderDirectory(vmDir, diskFull))
+            {
+                continue;
+            }
+
+            if (seedFull is not null && string.Equals(diskFull, seedFull, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!exportFileSet.Contains(diskFull))
+            {
+                throw new InvalidDataException(
+                    $"Cannot export VM '{vm.Identity.Name}': disk '{disk.Name}' is stored as a link or reparse point and would be omitted from the package. " +
+                    "Replace it with a regular file inside the VM directory before exporting.");
+            }
+        }
+
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destinationQvmFilePath))!);
         if (File.Exists(destinationQvmFilePath))
         {
@@ -639,7 +781,7 @@ public sealed class VmConfigurationStore
             await entryStream.WriteAsync(jsonBytes, cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (var file in EnumerateFilesWithoutLinks(vmDir))
+        foreach (var file in exportFiles)
         {
             var fileName = Path.GetFileName(file);
             if (seedFull is not null && string.Equals(Path.GetFullPath(file), seedFull, StringComparison.OrdinalIgnoreCase))
@@ -675,7 +817,8 @@ public sealed class VmConfigurationStore
     /// Reads the ZIP end-of-central-directory record and rejects archives that
     /// declare more entries than <paramref name="maxEntries"/> before any
     /// central-directory metadata is materialized. ZIP64 archives (entry count
-    /// 0xFFFF sentinel) fall through to the per-entry check.
+    /// 0xFFFF sentinel) are resolved through the ZIP64 locator/record instead
+    /// of falling through to <c>ZipArchive.Entries</c>.
     /// </summary>
     private static void PreValidateZipEntryCount(string archivePath, int maxEntries)
     {
@@ -684,18 +827,83 @@ public sealed class VmConfigurationStore
         const int maxCommentSize = 65535;
 
         using var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var tailSize = (int)Math.Min(stream.Length, eocdMinSize + maxCommentSize);
-        if (tailSize < eocdMinSize)
+        if (stream.Length < eocdMinSize)
         {
             return;
         }
 
+        var tailSize = (int)Math.Min(stream.Length, eocdMinSize + maxCommentSize);
         var tail = new byte[tailSize];
         stream.Seek(-tailSize, SeekOrigin.End);
-        var read = 0;
-        while (read < tailSize)
+        var read = ReadUpTo(stream, tail);
+        for (var i = read - eocdMinSize; i >= 0; i--)
         {
-            var n = stream.Read(tail, read, tailSize - read);
+            if (BitConverter.ToUInt32(tail, i) != eocdSignature)
+            {
+                continue;
+            }
+
+            var declaredEntries = BitConverter.ToUInt16(tail, i + 10);
+            ulong totalEntries = declaredEntries;
+            if (declaredEntries == ushort.MaxValue)
+            {
+                var eocdAbsoluteOffset = stream.Length - read + i;
+                totalEntries = ReadZip64TotalEntries(stream, eocdAbsoluteOffset)
+                    ?? throw new InvalidDataException(
+                        "Portable VM package has a ZIP64 end-of-central-directory sentinel but no readable ZIP64 directory record.");
+            }
+
+            if (totalEntries > (ulong)maxEntries)
+            {
+                throw new InvalidDataException(
+                    $"Portable VM package declares {totalEntries} entries, exceeding the maximum of {maxEntries}.");
+            }
+
+            return;
+        }
+    }
+
+    private static ulong? ReadZip64TotalEntries(FileStream stream, long eocdOffset)
+    {
+        const uint locatorSignature = 0x07064b50;
+        const uint recordSignature = 0x06064b50;
+
+        if (eocdOffset < 20)
+        {
+            return null;
+        }
+
+        var locator = new byte[20];
+        stream.Position = eocdOffset - 20;
+        if (ReadUpTo(stream, locator) != locator.Length ||
+            BitConverter.ToUInt32(locator, 0) != locatorSignature)
+        {
+            return null;
+        }
+
+        var recordOffset = BitConverter.ToUInt64(locator, 8);
+        if (recordOffset + 56 > (ulong)eocdOffset)
+        {
+            return null;
+        }
+
+        var record = new byte[56];
+        stream.Position = (long)recordOffset;
+        if (ReadUpTo(stream, record) != record.Length ||
+            BitConverter.ToUInt32(record, 0) != recordSignature)
+        {
+            return null;
+        }
+
+        return BitConverter.ToUInt64(record, 32);
+    }
+
+    private static int ReadUpTo(Stream stream, byte[] buffer)
+    {
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var n = stream.Read(buffer, read, buffer.Length - read);
             if (n <= 0)
             {
                 break;
@@ -704,27 +912,7 @@ public sealed class VmConfigurationStore
             read += n;
         }
 
-        for (var i = read - eocdMinSize; i >= 0; i--)
-        {
-            if (BitConverter.ToUInt32(tail, i) != eocdSignature)
-            {
-                continue;
-            }
-
-            var totalEntries = BitConverter.ToUInt16(tail, i + 10);
-            if (totalEntries == ushort.MaxValue)
-            {
-                return; // ZIP64 - leave the exact count to the streaming checks.
-            }
-
-            if (totalEntries > maxEntries)
-            {
-                throw new InvalidDataException(
-                    $"Portable VM package declares {totalEntries} entries, exceeding the maximum of {maxEntries}.");
-            }
-
-            return;
-        }
+        return read;
     }
 
     /// <summary>
@@ -1049,16 +1237,22 @@ public sealed class VmConfigurationStore
                 return new QemuImgInspection(false, null, null, null);
             }
 
-            string? ReadString(string name) =>
-                obj[name] is JsonValue node && node.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)
+            static string? ReadString(JsonObject source, string name) =>
+                source[name] is JsonValue node && node.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)
                     ? text
                     : null;
 
+            // qemu-img 11.x reports qcow2 data-file metadata under
+            // "format-specific": { "data": { "data-file": ... } }; older
+            // versions may still expose a top-level property.
+            var formatSpecificData = (obj["format-specific"] as JsonObject)?["data"] as JsonObject;
+
             return new QemuImgInspection(
                 Succeeded: true,
-                BackingFile: ReadString("backing-filename"),
-                DataFile: ReadString("data-file"),
-                Format: ReadString("format"));
+                BackingFile: ReadString(obj, "backing-filename"),
+                DataFile: ReadString(obj, "data-file") ??
+                          (formatSpecificData is null ? null : ReadString(formatSpecificData, "data-file")),
+                Format: ReadString(obj, "format"));
         }
         catch (OperationCanceledException)
         {
@@ -1082,15 +1276,23 @@ public sealed class VmConfigurationStore
     private async Task RebaseOverlayAsync(
         string overlayPath,
         string newBackingPath,
+        string? verifiedBackingFormat,
         CancellationToken cancellationToken)
     {
         var qemuImgPath = ResolveQemuImgExecutablePath()
             ?? throw new InvalidOperationException("qemu-img executable not found; cannot rebase linked-clone overlay.");
 
         // Preserve the real backing format: a raw base recorded as qcow2 in the
-        // overlay header becomes unopenable.
-        var backingFormat = await TryGetQemuImgImageFormatAsync(qemuImgPath, newBackingPath, cancellationToken)
-            .ConfigureAwait(false) ?? "qcow2";
+        // overlay header becomes unopenable. The format captured before the
+        // move is authoritative in both directions; probing the new location
+        // fails during rollback because the directory has not moved back yet.
+        var backingFormat = verifiedBackingFormat;
+        if (string.IsNullOrWhiteSpace(backingFormat))
+        {
+            backingFormat = await TryGetQemuImgImageFormatAsync(qemuImgPath, newBackingPath, cancellationToken)
+                .ConfigureAwait(false) ?? "qcow2";
+        }
+
         await RunQemuImgAsync(
             qemuImgPath,
             ["rebase", "-u", "-b", Path.GetFullPath(newBackingPath), "-F", backingFormat, Path.GetFullPath(overlayPath)],
@@ -1139,10 +1341,21 @@ public sealed class VmConfigurationStore
                     "Install QEMU (Settings > Install QEMU) and retry the import.");
             }
 
-            // Walk the whole chain, not just the first level.
+            // Walk the whole chain, not just the first level. Every image in
+            // the chain must be inspected and terminate in an image with no
+            // backing file; depth exhaustion and cycles are rejected.
+            const int maxChainDepth = 16;
             var current = diskFull;
-            for (var depth = 0; depth < 16; depth++)
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
+            var terminated = false;
+            for (var depth = 0; ; depth++)
             {
+                if (depth >= maxChainDepth)
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' has a backing chain deeper than {maxChainDepth} images; refusing to import an unverified chain.");
+                }
+
                 var inspection = await InspectQemuImgAsync(qemuImgPath, current, cancellationToken).ConfigureAwait(false);
                 if (!inspection.Succeeded)
                 {
@@ -1168,6 +1381,7 @@ public sealed class VmConfigurationStore
 
                 if (string.IsNullOrWhiteSpace(inspection.BackingFile))
                 {
+                    terminated = true;
                     break;
                 }
 
@@ -1187,12 +1401,24 @@ public sealed class VmConfigurationStore
                         $"Imported qcow2 disk '{diskFull}' references backing file '{resolved}' that is missing from the package.");
                 }
 
+                if (!visited.Add(resolved))
+                {
+                    throw new InvalidDataException(
+                        $"Imported qcow2 disk '{diskFull}' has a cyclic backing chain at '{resolved}'.");
+                }
+
                 current = resolved;
+            }
+
+            if (!terminated)
+            {
+                throw new InvalidDataException(
+                    $"Imported qcow2 disk '{diskFull}' has an unterminated backing chain.");
             }
         }
     }
 
-    private static bool HasQcow2Magic(string filePath)
+    public static bool HasQcow2Magic(string filePath)
     {
         try
         {
