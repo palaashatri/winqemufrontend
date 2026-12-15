@@ -27,7 +27,7 @@ No circular dependencies; `Core` must be unit-testable without XAML.
 
 ## First milestones
 
-1. **M0 Foundation** — solution + projects above, settings/persistence, logging, CI on `windows-latest` running `dotnet build` and `dotnet test`, unpackaged single-file packaging (MSIX not yet produced).
+1. **M0 Foundation** - solution + projects above, settings/persistence, logging, CI on `windows-latest` running `dotnet build` and `dotnet test`, unpackaged self-contained folder packaging (MSIX not yet produced).
 2. **M1 QEMU runtime** — locate/manage a QEMU install, `qemu-img`, capability probing (`-accel help`, `-machine help`, `-device help`), WHPX detection, command generation with unit tests.
 3. **M2–M3** — VM configuration model, presets, storage, UEFI firmware, user-mode networking, process lifecycle, a real QMP client with events (tested against a fake QMP server, §70).
 4. **M4** — express "create VM from ISO" wizard that boots a guest. A good first public demo is M4 with the guest shown in QEMU's own window; the embedded display (M5) comes after.

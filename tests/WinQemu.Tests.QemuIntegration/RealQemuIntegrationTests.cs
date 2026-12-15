@@ -135,6 +135,9 @@ public sealed class RealQemuIntegrationTests
 
             vm.Accelerator = VmAcceleratorMode.Tcg;
             vm.Firmware.FirmwareType = VmFirmwareType.Bios;
+            // CI runners have no sound driver and QEMU exits when the audio
+            // backend cannot initialize; these tests do not exercise audio.
+            vm.Audio.Enabled = false;
 
             var qemuImg = new QemuImgClient(runtime.QemuImgPath);
             await qemuImg.CreateDiskAsync(vm.Storage[0].Path, 64L * 1024 * 1024, "qcow2");
@@ -239,6 +242,8 @@ public sealed class RealQemuIntegrationTests
                 var vm = GuestPresetCatalog.CreateVmFromPreset(preset, "WHPX Smoke VM", testRoot, isoPath, 256, 2, 1);
                 vm.Accelerator = VmAcceleratorMode.Whpx;
                 vm.Firmware.FirmwareType = VmFirmwareType.Bios;
+                // No sound driver on CI runners; QEMU exits if audio init fails.
+                vm.Audio.Enabled = false;
                 vm.Storage.RemoveAll(d => d.Media == "disk");
 
                 var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(vm);
@@ -286,6 +291,8 @@ public sealed class RealQemuIntegrationTests
                 VmDirectoryLayout.EnsureStructure(vmDir);
                 var vm = GuestPresetCatalog.CreateVmFromPreset(preset, $"Test-{presetId}", vmDir, null, 256, 1, 1);
                 vm.Storage.Clear();
+                // No sound driver on CI runners; QEMU exits if audio init fails.
+                vm.Audio.Enabled = false;
 
                 var fw = FirmwareManager.PrepareFirmwareForVm(vm, runtime);
                 var endpoints = QemuCommandBuilder.AllocateLocalEndpoints(vm);
@@ -347,6 +354,9 @@ public sealed class RealQemuIntegrationTests
 
             vm.Accelerator = VmAcceleratorMode.Tcg;
             vm.Firmware.FirmwareType = VmFirmwareType.Bios;
+            // CI runners have no sound driver and QEMU exits when the audio
+            // backend cannot initialize; these tests do not exercise audio.
+            vm.Audio.Enabled = false;
             vm.Developer.EnableSerialConsole = true;
             vm.Graphics.Transport = VmDisplayTransport.VncEmbedded;
             vm.Storage.RemoveAll(d => d.Media == "disk");
