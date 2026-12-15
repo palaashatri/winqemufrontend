@@ -31,11 +31,22 @@ public static unsafe class FastFramebufferPresenter
             return;
         }
 
-        var totalBytes = width * height * 4;
-        if (sourceBgra.Length < totalBytes || destinationBgra.Length < totalBytes)
+        // Issue #30: compute sizes in long so large dimensions cannot wrap an
+        // int product and defeat the bounds check before MemoryCopy. The pixel
+        // count itself is validated first: even the long product overflows for
+        // dimensions near int.MaxValue.
+        if ((long)width * height > int.MaxValue / 4)
         {
             return;
         }
+
+        var totalBytesLong = (long)width * height * 4;
+        if (sourceBgra.Length < totalBytesLong || destinationBgra.Length < totalBytesLong)
+        {
+            return;
+        }
+
+        var totalBytes = (int)totalBytesLong;
 
         if (dirtyRects.Count == 0 ||
             (dirtyRects.Count == 1 && dirtyRects[0].X == 0 && dirtyRects[0].Y == 0 &&
@@ -45,7 +56,7 @@ public static unsafe class FastFramebufferPresenter
             return;
         }
 
-        var stride = width * 4;
+        var stride = (long)width * 4;
         fixed (byte* srcPtr = sourceBgra)
         fixed (byte* dstPtr = destinationBgra)
         {
@@ -60,10 +71,10 @@ public static unsafe class FastFramebufferPresenter
                     continue;
                 }
 
-                var rowBytes = (nuint)(rw * 4);
+                var rowBytes = (nuint)((long)rw * 4);
                 for (var row = 0; row < rh; row++)
                 {
-                    var offset = (ry + row) * stride + (rx * 4);
+                    var offset = (nuint)(((long)(ry + row) * stride) + ((long)rx * 4));
                     Buffer.MemoryCopy(srcPtr + offset, dstPtr + offset, rowBytes, rowBytes);
                 }
             }
@@ -109,23 +120,32 @@ public static unsafe class FastFramebufferPresenter
         }
     }
 
-    public static (int GuestX, int GuestY) MapViewPointToGuestPixel(
+    // Issue #38: returns null when the point lies outside the rendered
+    // placement rect (e.g. letterbox bars) instead of clamping to a guest
+    // edge pixel the user never pointed at. Callers must ignore null.
+    public static (int GuestX, int GuestY)? MapViewPointToGuestPixel(
         double viewX,
         double viewY,
         ViewportPlacement placement,
         int guestWidth,
         int guestHeight)
     {
-        if (placement.RenderedWidth <= 0 || placement.RenderedHeight <= 0)
+        if (placement.RenderedWidth <= 0 || placement.RenderedHeight <= 0 ||
+            guestWidth <= 0 || guestHeight <= 0 ||
+            !double.IsFinite(viewX) || !double.IsFinite(viewY))
         {
-            return (0, 0);
+            return null;
         }
 
         var relX = (viewX - placement.OffsetX) / placement.RenderedWidth;
         var relY = (viewY - placement.OffsetY) / placement.RenderedHeight;
+        if (relX < 0 || relX >= 1 || relY < 0 || relY >= 1)
+        {
+            return null;
+        }
 
-        var gx = (int)Math.Clamp(Math.Round(relX * (guestWidth - 1)), 0, Math.Max(0, guestWidth - 1));
-        var gy = (int)Math.Clamp(Math.Round(relY * (guestHeight - 1)), 0, Math.Max(0, guestHeight - 1));
+        var gx = (int)Math.Clamp(Math.Round(relX * (guestWidth - 1)), 0, guestWidth - 1);
+        var gy = (int)Math.Clamp(Math.Round(relY * (guestHeight - 1)), 0, guestHeight - 1);
         return (gx, gy);
     }
 
@@ -136,9 +156,15 @@ public static unsafe class FastFramebufferPresenter
     public static void SaveBgraAsPng(string filePath, ReadOnlySpan<byte> bgraPixels, int width, int height)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        if (width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+        if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue / 4)
         {
-            throw new ArgumentException("Invalid framebuffer dimensions or buffer length.");
+            throw new ArgumentException("Invalid framebuffer dimensions.");
+        }
+
+        var requiredBytes = (long)width * height * 4;
+        if (bgraPixels.Length < requiredBytes)
+        {
+            throw new ArgumentException("Invalid framebuffer buffer length.");
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);

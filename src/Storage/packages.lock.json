@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "winqemu.core": {
+        "type": "Project"
+      },
+      "winqemu.qemu": {
+        "type": "Project",
+        "dependencies": {
+          "WinQemu.Core": "[1.0.0, )"
+        }
+      }
+    }
+  }
+}

@@ -22,8 +22,15 @@ artifacts/
 *.sln.docstates
 *.nupkg
 *.snupkg
-project.lock.json
-project.fragment.lock.json
+# packages.lock.json files are committed on purpose (issue #49) - do not ignore them.
+
+# Secrets / signing material (issue #53)
+*.pfx
+*.key
+*.pem
+.env
+.env.*
+!.env.example
 
 # OS / Temp
 .DS_Store
@@ -31,3 +38,6 @@ Thumbs.db
 *.tmp
 *.bak
 *.swp
+
+# Local agent tooling config
+.serena/

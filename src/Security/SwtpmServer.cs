@@ -26,6 +26,8 @@ public sealed class SwtpmManager : IAsyncDisposable
     public string TpmStateDirectory => _tpmStateDirectory;
     public string ControlSocketPath => Path.Combine(_tpmStateDirectory, "swtpm-ctrl.sock");
     public bool IsExternalSwtpmRunning => _externalSwtpmProcess is { HasExited: false };
+    public int? SwtpmProcessId { get; private set; }
+    public int? ActivePort { get; private set; }
 
     public static string? LocateExternalSwtpmBinary(string? qemuDirectory = null)
     {
@@ -85,21 +87,92 @@ public sealed class SwtpmManager : IAsyncDisposable
             return null;
         }
 
+        try { SwtpmProcessId = _externalSwtpmProcess.Id; } catch { SwtpmProcessId = null; }
+
         // Drain redirected stdout/stderr asynchronously to avoid OS pipe buffer deadlocks.
         _externalSwtpmProcess.OutputDataReceived += (_, _) => { };
         _externalSwtpmProcess.ErrorDataReceived += (_, _) => { };
         try { _externalSwtpmProcess.BeginOutputReadLine(); } catch { }
         try { _externalSwtpmProcess.BeginErrorReadLine(); } catch { }
 
-        await Task.Delay(150, cancellationToken).ConfigureAwait(false);
-        if (_externalSwtpmProcess.HasExited)
+        var ready = false;
+        try
         {
-            _externalSwtpmProcess.Dispose();
-            _externalSwtpmProcess = null;
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_externalSwtpmProcess.HasExited)
+                {
+                    break;
+                }
+
+                try
+                {
+                    using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    probeCts.CancelAfter(TimeSpan.FromMilliseconds(250));
+                    using var probe = new TcpClient();
+                    await probe.ConnectAsync(IPAddress.Loopback, preferredPort, probeCts.Token).ConfigureAwait(false);
+                    ready = true;
+                    break;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                }
+
+                if (_externalSwtpmProcess.HasExited)
+                {
+                    break;
+                }
+
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            await CleanupFailedSwtpmAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        if (_externalSwtpmProcess.HasExited || !ready)
+        {
+            await CleanupFailedSwtpmAsync().ConfigureAwait(false);
             return null;
         }
 
+        ActivePort = preferredPort;
         return preferredPort;
+    }
+
+    private async Task CleanupFailedSwtpmAsync()
+    {
+        var proc = _externalSwtpmProcess;
+        _externalSwtpmProcess = null;
+        SwtpmProcessId = null;
+        ActivePort = null;
+        if (proc is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+        }
+
+        try { proc.Dispose(); } catch { }
     }
 
     public async ValueTask DisposeAsync()
@@ -120,6 +193,8 @@ public sealed class SwtpmManager : IAsyncDisposable
             }
             _externalSwtpmProcess.Dispose();
             _externalSwtpmProcess = null;
+            SwtpmProcessId = null;
+            ActivePort = null;
         }
 
         if (File.Exists(ControlSocketPath))

@@ -2,7 +2,8 @@ name: WinQEMU CI
 
 on:
   push:
-    branches: [ main, "agent/**", "comprehensive_visual_qa_pr" ]
+    branches: [ main, "agent/**" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
   schedule:
@@ -10,56 +11,197 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
 
+# Cancel superseded PR runs for the same ref; scheduled/main runs are not cancelled mid-flight.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build-test:
     name: Build & Test on Windows (windows-latest)
     runs-on: windows-latest
 
     steps:
+      # Actions are pinned to immutable commit SHAs (v4 tags resolved
+      # 2026-12-09 via `gh api repos/<owner>/<repo>/git/ref/tags/v4`):
+      #   actions/checkout@v4       -> 11d5960a326750d5838078e36cf38b85af677262
+      #   actions/setup-dotnet@v4   -> 67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+      #   actions/upload-artifact@v4 -> ea165f8d65b6e75b540449e92b4886f43607fa02
+      #   actions/download-artifact@v4 -> d3f86a106a0bac45b974a628896c90dbdf5c8093
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        # No dotnet-version here: global.json pins SDK 10.0.405 (rollForward latestFeature).
 
-      - name: Restore dependencies
-        run: dotnet restore WinQemu.sln
+      - name: Restore dependencies (locked)
+        run: dotnet restore WinQemu.sln --locked-mode
 
       - name: Build solution (Release)
-        run: dotnet build WinQemu.sln --configuration Release --no-restore
+        run: dotnet build WinQemu.sln --configuration Release --no-restore -p:TreatWarningsAsErrors=true
 
-      - name: Run Unit Tests
-        run: dotnet test tests/WinQemu.Tests.Unit/WinQemu.Tests.Unit.csproj --configuration Release --no-build --verbosity normal
+      # Shared script (scripts/test-all.ps1): runs the whole solution minus the
+      # real-QEMU integration tests, which need QEMU installed and a TRX gate
+      # below (issue #46) and therefore stay an explicit step. New test
+      # projects added to WinQemu.sln run here automatically (issue #50).
+      - name: Run Unit, Fake-QMP and UI Layout tests
+        shell: pwsh
+        # LaunchSmoke is excluded from CI: a hosted runner has no interactive
+        # desktop session, so a window can never appear there. Run it locally.
+        # Excluded by fully-qualified name so it does not depend on how the
+        # adapter maps traits.
+        run: pwsh scripts/test-all.ps1 -Filter "FullyQualifiedName!~RealQemu&FullyQualifiedName!~AppLaunchSmoke" -ExtraArgs "--no-build"
 
-      - name: Run Fake QMP Protocol Tests
-        run: dotnet test tests/WinQemu.Tests.FakeQmp/WinQemu.Tests.FakeQmp.csproj --configuration Release --no-build --verbosity normal
+      # Issue #46: install QEMU so the integration suite actually runs in CI
+      # instead of silently skipping, then fail the job if every test skipped
+      # or any test failed (parsed from the TRX report).
+      - name: Install QEMU
+        shell: pwsh
+        # Pinned to the 2026-08-11 build (QEMU 11.1.0 -- the version the fix
+        # branch was verified against). Floating here picked up a QEMU 12.0.0-rc
+        # from chocolatey, which silently changes the integration evidence.
+        run: choco install qemu --version=2026.8.11 -y --no-progress
 
-      - name: Run UI Automation & Layout Tests
-        run: dotnet test tests/WinQemu.Tests.UiAutomation/WinQemu.Tests.UiAutomation.csproj --configuration Release --no-build --verbosity normal
-
-      - name: Run Real-QEMU Integration Suite (if QEMU present)
-        run: dotnet test tests/WinQemu.Tests.QemuIntegration/WinQemu.Tests.QemuIntegration.csproj --configuration Release --no-build --verbosity normal
-
-      - name: Publish Standalone Release Binaries (win-x64)
+      - name: Run Real-QEMU Integration Suite
         shell: pwsh
         run: |
-          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-x64
-          Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-x64/ -Force
+          dotnet test tests/WinQemu.Tests.QemuIntegration/WinQemu.Tests.QemuIntegration.csproj --configuration Release --no-build --verbosity normal --logger "trx;LogFileName=integration.trx" --results-directory artifacts/test-results
+
+      - name: Verify integration tests actually ran (TRX gate)
+        shell: pwsh
+        run: |
+          $trxPath = "artifacts/test-results/integration.trx"
+          if (-not (Test-Path $trxPath)) {
+            Write-Host "::error::Integration TRX report not found at $trxPath"
+            exit 1
+          }
+          [xml]$trx = Get-Content $trxPath
+          $ns = New-Object System.Xml.XmlNamespaceManager($trx.NameTable)
+          $ns.AddNamespace("t", $trx.DocumentElement.NamespaceURI)
+          $passed = $trx.SelectNodes("//t:UnitTestResult[@outcome='Passed']", $ns).Count
+          $failed = $trx.SelectNodes("//t:UnitTestResult[@outcome='Failed']", $ns).Count
+          $skipped = $trx.SelectNodes("//t:UnitTestResult[@outcome='NotExecuted']", $ns).Count
+          Write-Host "Integration results: Passed=$passed Failed=$failed Skipped=$skipped"
+          if ($failed -gt 0) {
+            Write-Host "::error::$failed integration test(s) failed"
+            exit 1
+          }
+          if ($passed -eq 0) {
+            Write-Host "::error::No integration test passed (all skipped?) - refusing a green job with zero real-QEMU evidence"
+            exit 1
+          }
+          # Partial-skip guard: a single passing test (e.g. only the TCG
+          # lifecycle test) must not count as full evidence. WHPX may
+          # legitimately skip on hosts without nested virtualization, so
+          # require at least 3 passing tests rather than zero skips.
+          if ($passed -lt 3) {
+            Write-Host "::error::Only $passed integration test(s) passed ($skipped skipped) - need at least 3 for meaningful real-QEMU evidence"
+            exit 1
+          }
+
+      # Release binaries are only produced for nightly/tag/main pushes
+      # (issue #50): PR and agent-branch builds test but do not publish.
+      # NOT single-file: WinUI 3 apps crash at startup when published with
+      # PublishSingleFile (COMException 0x80040111 "ClassFactory cannot supply
+      # requested class" at Application.Start). Ship the folder as a ZIP.
+      - name: Publish Standalone Release Binaries (win-x64)
+        if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        shell: pwsh
+        run: |
+          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:DebugType=embedded -o artifacts/win-x64
+          Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-x64/ -Force
           Compress-Archive -Path "artifacts/win-x64/*" -DestinationPath "artifacts/WinQemu-win-x64.zip" -Force
 
       - name: Publish Standalone Release Binaries (win-arm64)
+        if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         shell: pwsh
         run: |
-          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:PublishSingleFile=true -p:DebugType=embedded -o artifacts/win-arm64
-          Copy-Item THIRD_PARTY_NOTICES.md, README.md artifacts/win-arm64/ -Force
+          dotnet publish src/App/WinQemu.App.csproj -c Release -r win-arm64 -p:Platform=ARM64 --self-contained true -p:DebugType=embedded -o artifacts/win-arm64
+          Copy-Item THIRD_PARTY_NOTICES.md, README.md, LICENSE artifacts/win-arm64/ -Force
           Compress-Archive -Path "artifacts/win-arm64/*" -DestinationPath "artifacts/WinQemu-win-arm64.zip" -Force
 
-      - name: Generate SHA-256 Checksums
+      # Issue #52: prove the published single-file exe actually starts
+      # (extraction + native library loading) before it is uploaded.
+      - name: Smoke-launch published WinQemu.App.exe (win-x64)
+        if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "winqemu-smoke"
+          if (Test-Path $smokeDir) { Remove-Item $smokeDir -Recurse -Force }
+          Expand-Archive -Path "artifacts/WinQemu-win-x64.zip" -DestinationPath $smokeDir -Force
+          $exe = Join-Path $smokeDir "WinQemu.App.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Host "::error::WinQemu.App.exe missing from published zip"
+            exit 1
+          }
+          $proc = Start-Process -FilePath $exe -PassThru
+          try {
+            Start-Sleep -Seconds 10
+            $proc.Refresh()
+            if ($proc.HasExited) {
+              Write-Host "::error::WinQemu.App.exe exited early with code $($proc.ExitCode) during smoke launch"
+              exit 1
+            }
+            Write-Host "Smoke launch OK: WinQemu.App.exe still running after 10s (PID $($proc.Id))"
+          }
+          finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload Windows Binary Artifacts
+        if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: WinQemu-Windows-Binaries
+          path: |
+            artifacts/WinQemu-win-x64.zip
+            artifacts/WinQemu-win-arm64.zip
+          retention-days: 30
+          if-no-files-found: error
+
+  # Issue #49: checksums and the package inventory are generated in a
+  # separate job from the (downloaded) artifact, not on the runner that
+  # produced the binaries, so a compromised build job cannot trivially
+  # mint matching checksums for a trojan ZIP.
+  checksums:
+    name: Checksums & Package Inventory
+    needs: build-test
+    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download Windows Binary Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: WinQemu-Windows-Binaries
+          path: artifacts
+
+      # Code signing is not yet configured (no certificate in CI). To enable:
+      # add the PFX as the WINQEMU_CODESIGN_PFX secret (and its password as
+      # WINQEMU_CODESIGN_PASSWORD), then uncomment the signtool step below so
+      # signing happens BEFORE hashing. Until then artifacts are unsigned -
+      # SHA256SUMS.txt proves integrity against this workflow run only, not
+      # publisher identity. See docs/SECURITY.md.
+      # - name: Sign binaries
+      #   if: ${{ secrets.WINQEMU_CODESIGN_PFX != '' }}
+      #   shell: pwsh
+      #   run: |
+      #     $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+      #     [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINQEMU_CODESIGN_PFX))
+      #     Get-ChildItem artifacts/*.zip | ForEach-Object {
+      #       signtool sign /fd SHA256 /f $pfx /p $env:WINQEMU_CODESIGN_PASSWORD $_.FullName
+      #     }
+
+      - name: Generate SHA-256 Checksums and Package Inventory
         shell: pwsh
         run: |
           $lines = Get-ChildItem artifacts/*.zip | Sort-Object Name | ForEach-Object {
@@ -68,13 +210,51 @@ jobs:
           }
           $lines | Set-Content -Path "artifacts/SHA256SUMS.txt" -Encoding UTF8
 
-      - name: Upload Windows Binary Artifacts
-        uses: actions/upload-artifact@v4
+          # NOTE (honest inventory, not an SPDX SBOM): SBOM tooling is pending.
+          # This manifest lists the pinned NuGet dependencies taken from the
+          # committed packages.lock.json files (falling back to the
+          # PackageReference declarations in the project files).
+          $inventory = @(
+            "WinQEMU package inventory (generated by CI; not an SPDX SBOM - SBOM tooling pending)",
+            "Generated: $(Get-Date -AsUTC -Format o)",
+            ""
+          )
+          $lockFiles = Get-ChildItem -Recurse -Filter "packages.lock.json" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\(bin|obj|artifacts)\\' }
+          if ($lockFiles) {
+            foreach ($lock in $lockFiles) {
+              $projectName = Split-Path (Split-Path $lock.FullName -Parent) -Leaf
+              $json = Get-Content $lock.FullName -Raw | ConvertFrom-Json
+              foreach ($tfmProp in $json.dependencies.PSObject.Properties) {
+                foreach ($depProp in $tfmProp.Value.PSObject.Properties) {
+                  $dependency = $depProp.Value
+                  if ($dependency.type -eq 'Project') { continue }
+                  # Transitive packages only carry 'resolved'; direct ones carry
+                  # 'requested' (a range). Prefer the resolved version.
+                  $version = if ($dependency.resolved) { $dependency.resolved } elseif ($dependency.requested) { $dependency.requested } else { '' }
+                  $inventory += "$projectName | $($depProp.Name) | $version"
+                }
+              }
+            }
+          } else {
+            Get-ChildItem -Recurse -Filter "*.csproj" |
+              Where-Object { $_.FullName -notmatch '\\(bin|obj|artifacts)\\' } |
+              ForEach-Object {
+                $projectName = $_.BaseName
+                Select-String -Path $_.FullName -Pattern 'PackageReference Include="([^"]+)" Version="([^"]+)"' |
+                  ForEach-Object { $inventory += "$projectName | $($_.Matches[0].Groups[1].Value) | $($_.Matches[0].Groups[2].Value)" }
+              }
+          }
+          $inventory | Set-Content -Path "artifacts/PACKAGE-INVENTORY.txt" -Encoding UTF8
+          Get-Content "artifacts/SHA256SUMS.txt"
+          Get-Content "artifacts/PACKAGE-INVENTORY.txt"
+
+      - name: Upload Checksums and Package Inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: WinQemu-Windows-Binaries
+          name: WinQemu-Checksums
           path: |
-            artifacts/WinQemu-win-x64.zip
-            artifacts/WinQemu-win-arm64.zip
             artifacts/SHA256SUMS.txt
+            artifacts/PACKAGE-INVENTORY.txt
           retention-days: 30
           if-no-files-found: error

@@ -25,6 +25,25 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
 
     public int Port { get; }
     public Func<JsonObject, StreamWriter, Task>? CustomCommandHandler { get; set; }
+    public System.Collections.Concurrent.ConcurrentQueue<string> ReceivedCommands { get; } = new();
+
+    /// <summary>When true, the greeting and the default query-status response are each written as two TCP chunks with a delay between them (issue #47 split-frame case).</summary>
+    public bool SplitFrames { get; set; }
+
+    /// <summary>When true, qmp_capabilities is read but never answered (issue #47 handshake-failure case).</summary>
+    public bool DropCapabilitiesResponse { get; set; }
+
+    private async Task WriteRawChunkedAsync(string text)
+    {
+        var stream = _acceptedClient!.GetStream();
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var half = bytes.Length / 2;
+        await stream.WriteAsync(bytes[..half]).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+        await Task.Delay(75).ConfigureAwait(false);
+        await stream.WriteAsync(bytes[half..]).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+    }
 
     public void Start()
     {
@@ -62,9 +81,15 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
             _writer = new StreamWriter(stream, utf8, 4096, leaveOpen: true) { AutoFlush = true };
 
             // Send QMP Greeting
-            await _writer.WriteLineAsync(
-                """{"QMP":{"version":{"qemu":{"micro":0,"minor":1,"major":11},"package":"v11.1.0-fake"},"capabilities":["oob"]}}""")
-                .ConfigureAwait(false);
+            const string greeting = """{"QMP":{"version":{"qemu":{"micro":0,"minor":1,"major":11},"package":"v11.1.0-fake"},"capabilities":["oob"]}}""";
+            if (SplitFrames)
+            {
+                await WriteRawChunkedAsync(greeting + "\n").ConfigureAwait(false);
+            }
+            else
+            {
+                await _writer.WriteLineAsync(greeting).ConfigureAwait(false);
+            }
 
             while (!_cts.Token.IsCancellationRequested)
             {
@@ -82,10 +107,14 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
 
                 var cmd = req["execute"]?.GetValue<string>() ?? string.Empty;
                 var id = req["id"]?.GetValue<string>();
+                ReceivedCommands.Enqueue(cmd);
 
                 if (cmd == "qmp_capabilities")
                 {
-                    await _writer.WriteLineAsync($$"""{"return":{},"id":"{{id}}" }""").ConfigureAwait(false);
+                    if (!DropCapabilitiesResponse)
+                    {
+                        await _writer.WriteLineAsync($$"""{"return":{},"id":"{{id}}" }""").ConfigureAwait(false);
+                    }
                     continue;
                 }
 
@@ -99,7 +128,14 @@ public sealed class DeterministicFakeQmpServer : IAsyncDisposable
                 switch (cmd)
                 {
                     case "query-status":
-                        await _writer.WriteLineAsync($$"""{"return":{"running":true,"singlestep":false,"status":"running"},"id":"{{id}}" }""").ConfigureAwait(false);
+                        if (SplitFrames)
+                        {
+                            await WriteRawChunkedAsync($$"""{"return":{"running":true,"singlestep":false,"status":"running"},"id":"{{id}}" }""" + "\n").ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await _writer.WriteLineAsync($$"""{"return":{"running":true,"singlestep":false,"status":"running"},"id":"{{id}}" }""").ConfigureAwait(false);
+                        }
                         break;
                     case "stop":
                         await _writer.WriteLineAsync("""{"event":"STOP","timestamp":{"seconds":1730000000,"microseconds":100}}""").ConfigureAwait(false);
@@ -227,7 +263,7 @@ public sealed class FakeQmpServerTests
     }
 
     [Fact]
-    public async Task MissingRequestId_And_UnexpectedQemuError_HandledDeterministically()
+    public async Task MissingRequestId_FallsBackToFirstPendingRequest_AcceptedLimitation_UnexpectedQemuErrorHandledDeterministically()
     {
         await using var server = new DeterministicFakeQmpServer();
         server.CustomCommandHandler = async (req, writer) =>
@@ -301,5 +337,64 @@ public sealed class FakeQmpServerTests
 
         var allowed = await client.ExecuteInspectorCommandAsync("quit", allowDestructiveRawMode: true);
         Assert.Contains("return", allowed);
+    }
+
+    // Issue #47: real QEMU does not guarantee whole-line TCP writes. The
+    // greeting and a response split mid-JSON across reads must still
+    // negotiate and execute.
+    [Fact]
+    public async Task SplitFrames_GreetingAndResponseInTwoChunks_ClientCompletesExecute()
+    {
+        await using var server = new DeterministicFakeQmpServer { SplitFrames = true };
+        server.Start();
+
+        await using var client = new QmpClient();
+        await client.ConnectTcpLoopbackAsync(server.Port);
+        Assert.NotNull(client.Greeting);
+        Assert.Equal(11, client.Greeting!.Major);
+
+        var status = await client.QueryStatusAsync();
+        Assert.True(status.Running);
+        Assert.Equal("running", status.Status);
+    }
+
+    // Issue #47: a server that never answers qmp_capabilities must surface a
+    // connect failure promptly, not hang the caller.
+    [Fact]
+    public async Task CapabilitiesFailure_ServerNeverResponds_ConnectThrowsWithinBound()
+    {
+        await using var server = new DeterministicFakeQmpServer { DropCapabilitiesResponse = true };
+        server.Start();
+
+        await using var client = new QmpClient();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        // Bound the await itself: if the client never settles, the test must
+        // fail at the test deadline instead of hanging the run.
+        var connectEx = await Assert.ThrowsAnyAsync<TimeoutException>(() =>
+                client.ConnectTcpLoopbackAsync(server.Port, TimeSpan.FromSeconds(3)))
+            .WaitAsync(TimeSpan.FromSeconds(20));
+        stopwatch.Stop();
+
+        // Distinguish the client's own connect timeout from the test deadline.
+        Assert.Contains("Timed out connecting", connectEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15),
+            $"Capabilities-failure connect took {stopwatch.Elapsed}; expected a bounded failure under 15s.");
+
+        // The failure must come from the unanswered negotiation, not from an
+        // unrelated connection error: the server saw qmp_capabilities.
+        var sawCapabilities = false;
+        var capabilitiesDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+        while (DateTimeOffset.UtcNow < capabilitiesDeadline)
+        {
+            if (server.ReceivedCommands.Contains("qmp_capabilities"))
+            {
+                sawCapabilities = true;
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.True(sawCapabilities, "The fake server never received qmp_capabilities; this was not a negotiation timeout.");
     }
 }

@@ -11,7 +11,41 @@ public sealed record QemuRuntimeInfo(
     string? QemuImgPath,
     IReadOnlyDictionary<VmArchitecture, string> TargetBinaries,
     IReadOnlyList<string> FirmwareFiles,
-    string HealthSummary);
+    string HealthSummary)
+{
+    public string? GetBinaryPathForArchitecture(VmArchitecture arch)
+    {
+        if (TargetBinaries.TryGetValue(arch, out var existing) &&
+            !string.IsNullOrWhiteSpace(existing) &&
+            File.Exists(existing))
+        {
+            return existing;
+        }
+
+        var exeName = $"{arch.ToQemuSystemBinaryName()}.exe";
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(DirectoryPath))
+        {
+            candidates.Add(DirectoryPath);
+        }
+        candidates.AddRange(QemuRuntimeLocator.GetCandidateDirectories());
+
+        foreach (var dir in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                continue;
+            }
+            var fullPath = Path.Combine(dir, exeName);
+            if (File.Exists(fullPath))
+            {
+                return fullPath;
+            }
+        }
+
+        return null;
+    }
+}
 
 public sealed class QemuRuntimeLocator
 {
@@ -89,28 +123,17 @@ public sealed class QemuRuntimeLocator
         }
 
         list.Add(AppSettings.GetDefaultManagedQemuDirectory());
-        list.Add(Path.Combine(AppContext.BaseDirectory, "Runtime", "qemu"));
-        list.Add(@"C:\Program Files\qemu");
-        list.Add(@"C:\Program Files (x86)\qemu");
-        list.Add(@"C:\msys64\ucrt64\bin");
-        list.Add(@"C:\msys64\mingw64\bin");
 
-        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrWhiteSpace(userProfile))
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(programFiles))
         {
-            list.Add(Path.Combine(userProfile, "scoop", "apps", "qemu", "current"));
+            list.Add(Path.Combine(programFiles, "qemu"));
         }
 
-        var pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrWhiteSpace(pathEnv))
+        var programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        if (!string.IsNullOrWhiteSpace(programFilesX86))
         {
-            foreach (var part in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (part.Contains("qemu", StringComparison.OrdinalIgnoreCase))
-                {
-                    list.Add(part);
-                }
-            }
+            list.Add(Path.Combine(programFilesX86, "qemu"));
         }
 
         return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -136,8 +159,29 @@ public sealed class QemuRuntimeLocator
                 return "Unknown version";
             }
 
-            var firstLine = proc.StandardOutput.ReadLine();
-            proc.WaitForExit(3000);
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                proc.WaitForExitAsync(timeoutCts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.WaitForExit(1000); } catch { }
+            }
+
+            // Bound the drains too: a helper process can keep the pipes open
+            // after the parent exits, and this runs during app initialization.
+            string stdout;
+            try { stdout = stdoutTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
+            catch { stdout = string.Empty; }
+            try { _ = stderrTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
+            catch { }
+            finally { try { proc.StandardOutput.Close(); } catch { } try { proc.StandardError.Close(); } catch { } }
+
+            var firstLine = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(firstLine))
             {
                 // e.g. "QEMU emulator version 10.1.0 (v10.1.0-12089-...)"

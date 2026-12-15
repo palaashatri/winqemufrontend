@@ -15,8 +15,9 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
     <DebugType>embedded</DebugType>
-    <IncludeAllContentForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeAllContentForSelfExtract>
-    <EnableCompressionInSingleFile Condition="'$(PublishSingleFile)' == 'true'">true</EnableCompressionInSingleFile>
+    <!-- Deliberately no PublishSingleFile: WinUI 3 apps crash at startup
+         (COMException 0x80040111 at Application.Start) when published as a
+         single file. Releases ship the publish folder as a ZIP instead. -->
     <ApplicationIcon>..\..\assets\brand\icon.ico</ApplicationIcon>
   </PropertyGroup>
 

@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+# Assumed binary (never line-ending converted)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.zip binary
+*.qvm binary
+*.qcow2 binary
+*.fd binary
+*.exe binary
+*.dll binary

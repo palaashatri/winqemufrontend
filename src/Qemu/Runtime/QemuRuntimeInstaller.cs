@@ -211,14 +211,8 @@ public sealed class QemuRuntimeInstaller
         CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(targetDirectory);
-        var sevenZipCandidates = new[]
-        {
-            @"C:\Program Files\7-Zip\7z.exe",
-            @"C:\Program Files (x86)\7-Zip\7z.exe",
-            "7z.exe"
-        };
-
-        var sevenZipExe = sevenZipCandidates.FirstOrDefault(File.Exists) ?? "7z.exe";
+        var sevenZipExe = ResolveSevenZipExe();
+        await ValidateArchiveEntriesAsync(sevenZipExe, installerPath, cancellationToken).ConfigureAwait(false);
         var psi = new ProcessStartInfo
         {
             FileName = sevenZipExe,
@@ -272,6 +266,122 @@ public sealed class QemuRuntimeInstaller
                 err = await stdoutTask.ConfigureAwait(false);
             }
             throw new InvalidOperationException($"Failed to extract QEMU runtime (exit code {proc.ExitCode}): {err}");
+        }
+    }
+
+    private static string ResolveSevenZipExe()
+    {
+        var candidates = new List<string>();
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(programFiles))
+        {
+            candidates.Add(Path.Combine(programFiles, "7-Zip", "7z.exe"));
+        }
+        var programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        if (!string.IsNullOrWhiteSpace(programFilesX86))
+        {
+            candidates.Add(Path.Combine(programFilesX86, "7-Zip", "7z.exe"));
+        }
+
+        var found = candidates.FirstOrDefault(File.Exists);
+        if (found is not null)
+        {
+            return found;
+        }
+
+        throw new InvalidOperationException(
+            "7-Zip (7z.exe) was not found under Program Files. Install 7-Zip and try again; WinQemu will not resolve 7z.exe from PATH.");
+    }
+
+    private static async Task ValidateArchiveEntriesAsync(
+        string sevenZipExe,
+        string archivePath,
+        CancellationToken cancellationToken)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = sevenZipExe,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add("l");
+        psi.ArgumentList.Add("-slt");
+        psi.ArgumentList.Add(archivePath);
+
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start 7-Zip archive listing.");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+
+        var listing = await stdoutTask.ConfigureAwait(false);
+        var errors = await stderrTask.ConfigureAwait(false);
+        // A nonzero exit means the listing is not trustworthy even if stdout
+        // contains partial text.
+        if (proc.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Failed to list QEMU runtime archive (exit code {proc.ExitCode}): {errors}");
+        }
+
+        // 7-Zip prints an archive-level metadata block (including the archive's
+        // own absolute Path) before the per-member records, separated by a
+        // dashed line. Only member records may be validated as entry paths.
+        var inMemberSection = false;
+        var memberCount = 0;
+        foreach (var rawLine in listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (!inMemberSection)
+            {
+                if (line.StartsWith("----------", StringComparison.Ordinal))
+                {
+                    inMemberSection = true;
+                }
+
+                continue;
+            }
+
+            if (!line.StartsWith("Path = ", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            memberCount++;
+
+            var entry = line["Path = ".Length..].Trim();
+            if (string.IsNullOrWhiteSpace(entry))
+            {
+                continue;
+            }
+
+            var isAbsolute = Path.IsPathFullyQualified(entry) ||
+                             Path.IsPathRooted(entry) ||
+                             entry.StartsWith("/", StringComparison.Ordinal) ||
+                             entry.StartsWith("\\", StringComparison.Ordinal) ||
+                             (entry.Length >= 2 && entry[1] == ':');
+            var segments = entry.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            var hasParentSegment = segments.Any(s => string.Equals(s, "..", StringComparison.Ordinal));
+            if (isAbsolute || hasParentSegment)
+            {
+                throw new InvalidDataException(
+                    $"QEMU runtime archive entry '{entry}' is absolute or escapes the extraction directory; refusing to extract.");
+            }
+        }
+
+        if (!inMemberSection || memberCount == 0)
+        {
+            throw new InvalidDataException(
+                "7-Zip listing did not contain the expected member records; refusing to extract an unverified archive.");
         }
     }
 

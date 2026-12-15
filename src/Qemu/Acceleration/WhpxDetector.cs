@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using WinQemu.Qemu.Capabilities;
 
 namespace WinQemu.Qemu.Acceleration;
 
@@ -157,7 +158,7 @@ public static partial class WhpxDetector
         // Least privilege by default (§7, §57): only the narrow DISM command requests elevation via runas.
         return new ProcessStartInfo
         {
-            FileName = "dism.exe",
+            FileName = Path.Combine(Environment.SystemDirectory, "dism.exe"),
             Arguments = "/Online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart",
             Verb = "runas",
             UseShellExecute = true,
@@ -220,11 +221,13 @@ public static partial class WhpxDetector
             var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
             await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             var output = await stdoutTask.ConfigureAwait(false);
-            _ = await stderrTask.ConfigureAwait(false);
+            var errorOutput = await stderrTask.ConfigureAwait(false);
 
-            return proc.ExitCode == 0 &&
-                   output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                       .Any(line => string.Equals(line.Trim(), "whpx", StringComparison.OrdinalIgnoreCase));
+            // Accept the accel token from stdout or stderr regardless of exit code,
+            // matching the capability prober fallback (one shared parser).
+            var combined = string.IsNullOrWhiteSpace(errorOutput) ? output : $"{output}\n{errorOutput}";
+            return QemuCapabilityProber.ParseAccelerators(combined)
+                .Contains("whpx", StringComparer.OrdinalIgnoreCase);
         }
         catch
         {

@@ -51,6 +51,13 @@ public static class PortForwardingManager
                 continue;
             }
 
+            if (!string.IsNullOrWhiteSpace(rule.HostBindAddress) &&
+                (!IPAddress.TryParse(rule.HostBindAddress.Trim(), out var bindAddress) ||
+                 !IPAddress.IsLoopback(bindAddress)))
+            {
+                errors.Add($"Rule '{rule.Name}' has invalid host bind address '{rule.HostBindAddress}': only loopback addresses (127.0.0.1, ::1) are allowed for port forwarding.");
+            }
+
             if (rule.HostPort < 1024)
             {
                 warnings.Add($"Rule '{rule.Name}' uses privileged host port {rule.HostPort}. Prefer ports 1024–65535 when running unelevated.");
