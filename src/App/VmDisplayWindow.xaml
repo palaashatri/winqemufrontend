@@ -37,15 +37,14 @@
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
                     <Border x:Name="AccelBadgeBorder"
-                            Background="#238636"
-                            BorderBrush="#2EA043"
+                            Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                             BorderThickness="1"
                             CornerRadius="10"
                             Padding="8,2"
                             VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Spacing="5">
-                            <FontIcon x:Name="AccelBadgeIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="11" Foreground="White" />
-                            <TextBlock x:Name="AccelBadgeText" Text="WHPX ACCELERATED" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                            <FontIcon x:Name="AccelBadgeIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="11" />
+                            <TextBlock x:Name="AccelBadgeText" Text="WHPX ACCELERATED" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -56,32 +55,32 @@
                               HorizontalScrollBarVisibility="Hidden"
                               VerticalScrollBarVisibility="Disabled">
                     <StackPanel Orientation="Horizontal" Spacing="6">
-                        <Button x:Name="PauseResumeBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnPauseResumeClick" AutomationProperties.Name="Pause or Resume Guest" ToolTipService.ToolTip="Pause or resume virtual machine">
+                        <Button x:Name="PauseResumeBtn" Click="OnPauseResumeClick" AutomationProperties.Name="Pause or Resume Guest" ToolTipService.ToolTip="Pause or resume virtual machine">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon x:Name="PauseResumeIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE769;" FontSize="14" />
                                 <TextBlock x:Name="PauseResumeText" Text="Pause" />
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnRestartClick" AutomationProperties.Name="Restart Guest" ToolTipService.ToolTip="Send warm reset signal">
+                        <Button Click="OnRestartClick" AutomationProperties.Name="Restart Guest" ToolTipService.ToolTip="Send warm reset signal">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE72C;" FontSize="14" />
                                 <TextBlock Text="Restart" />
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource ToolbarCompactButtonStyle}" Content="Ctrl+Alt+Del" Click="OnCtrlAltDelClick" AutomationProperties.Name="Send Ctrl+Alt+Del" ToolTipService.ToolTip="Send Ctrl+Alt+Del key sequence to guest" />
-                        <Button Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnScreenshotClick" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Capture guest framebuffer screenshot">
+                        <Button Content="Ctrl+Alt+Del" Click="OnCtrlAltDelClick" AutomationProperties.Name="Send Ctrl+Alt+Del" ToolTipService.ToolTip="Send Ctrl+Alt+Del key sequence to guest" />
+                        <Button Click="OnScreenshotClick" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Capture guest framebuffer screenshot">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE722;" FontSize="14" />
                                 <TextBlock Text="Capture" />
                             </StackPanel>
                         </Button>
-                        <Button x:Name="FullscreenBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnFullscreenClick" AutomationProperties.Name="Toggle Fullscreen" ToolTipService.ToolTip="Toggle fullscreen display">
+                        <Button x:Name="FullscreenBtn" Click="OnFullscreenClick" AutomationProperties.Name="Toggle Fullscreen" ToolTipService.ToolTip="Toggle fullscreen display">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon x:Name="FullscreenIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE740;" FontSize="14" />
                                 <TextBlock x:Name="FullscreenText" Text="Fullscreen" />
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource AccentButtonStyle}" Padding="10,6" MinHeight="32" CornerRadius="4" Click="OnShutDownClick" AutomationProperties.Name="Graceful Shut Down" ToolTipService.ToolTip="Request graceful guest shutdown">
+                        <Button Style="{StaticResource AccentButtonStyle}" Click="OnShutDownClick" AutomationProperties.Name="Graceful Shut Down" ToolTipService.ToolTip="Request graceful guest shutdown">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7E8;" FontSize="14" />
                                 <TextBlock Text="Shut Down" />

@@ -6,317 +6,82 @@
     Title="WinQEMU — Virtual Machine Manager">
 
     <Grid x:Name="MainRootGrid" SizeChanged="OnMainRootSizeChanged" AllowDrop="True" DragOver="OnMainRootDragOver" Drop="OnMainRootDrop">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Modifiers="Control" Key="N" Invoked="OnNavAcceleratorInvoked" />
+            <KeyboardAccelerator Modifiers="Menu" Key="Number1" Invoked="OnNavAcceleratorInvoked" />
+            <KeyboardAccelerator Modifiers="Menu" Key="Number2" Invoked="OnNavAcceleratorInvoked" />
+        </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
-            <RowDefinition Height="44" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="32" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Native Integrated Windows 11 Title Bar Region (§4, §85) -->
-        <Border x:Name="CustomTitleBar" Grid.Row="0" Background="Transparent" Padding="14,0,148,0">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Image x:Name="TitleBarBrandIcon" Width="20" Height="20" Stretch="Uniform" />
-                    <TextBlock Text="WinQEMU" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
-                    <TextBlock x:Name="TitleBarSubtitle"
-                               Text="Virtual Machine Manager for Windows 11"
-                               Style="{StaticResource CaptionTextBlockStyle}"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               VerticalAlignment="Center" />
-                </StackPanel>
-
-                <!-- Status Pills in Title Bar -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Border x:Name="WhpxStatusPill"
-                            Background="#238636"
-                            BorderBrush="#2EA043"
-                            BorderThickness="1"
-                            CornerRadius="10"
-                            Padding="9,3"
-                            VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" Spacing="5">
-                            <FontIcon x:Name="WhpxStatusPillIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="11" Foreground="White" />
-                            <TextBlock x:Name="WhpxStatusPillText" Text="Probing Acceleration..." FontSize="11" FontWeight="SemiBold" Foreground="White" />
-                        </StackPanel>
-                    </Border>
-                    <Border x:Name="QemuVersionPillBorder"
-                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1"
-                            CornerRadius="10"
-                            Padding="9,3"
-                            VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" Spacing="5">
-                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE964;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock x:Name="QemuVersionPillText" Text="QEMU Runtime" FontSize="11" FontWeight="SemiBold" />
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-            </Grid>
+        <!-- Title bar: icon + app name only; Mica shows through -->
+        <Border x:Name="CustomTitleBar" Grid.Row="0" Height="32" Background="Transparent" Padding="12,0,148,0">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Image x:Name="TitleBarBrandIcon" Width="16" Height="16" Stretch="Uniform" />
+                <TextBlock Text="WinQEMU" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center" />
+            </StackPanel>
         </Border>
 
-        <!-- Row 1: Fluent Left Navigation Sidebar + Workspace -->
-        <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="SidebarColumn" Width="228" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
+        <!-- Standard left NavigationView; adapts expanded / compact / minimal by itself -->
+        <NavigationView x:Name="MainNav"
+                        Grid.Row="1"
+                        PaneDisplayMode="Auto"
+                        IsBackButtonVisible="Collapsed"
+                        IsSettingsVisible="False"
+                        ItemInvoked="OnMainNavItemInvoked"
+                        DisplayModeChanged="OnMainNavDisplayModeChanged"
+                        AutomationProperties.AutomationId="PrimaryNavigationBar">
+            <NavigationView.MenuItems>
+            <NavigationViewItem x:Name="NavHomeBtn" Content="Library" Tag="home" IsSelected="True"
+                                AutomationProperties.AutomationId="NavHomeBtn"
+                                AutomationProperties.Name="Home Virtual Machine Library"
+                                ToolTipService.ToolTip="Home Virtual Machine Library">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE80F;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="NavWizardBtn" Content="New VM" Tag="wizard"
+                                AutomationProperties.AutomationId="NavWizardBtn"
+                                AutomationProperties.Name="Create New Virtual Machine"
+                                ToolTipService.ToolTip="Create New Virtual Machine">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE710;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="NavConsoleBtn" Content="Guest Display" Tag="console"
+                                AutomationProperties.AutomationId="NavConsoleBtn"
+                                AutomationProperties.Name="Embedded Guest Display Console"
+                                ToolTipService.ToolTip="Embedded Guest Display Console">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7F4;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="NavHardwareBtn" Content="Hardware Editor" Tag="hardware"
+                                AutomationProperties.AutomationId="NavHardwareBtn"
+                                AutomationProperties.Name="Advanced Hardware Editor"
+                                ToolTipService.ToolTip="Advanced Hardware Editor">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE964;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="NavSnapshotsBtn" Content="Snapshots &amp; Clone" Tag="snapshots"
+                                AutomationProperties.AutomationId="NavSnapshotsBtn"
+                                AutomationProperties.Name="Snapshots and Cloning"
+                                ToolTipService.ToolTip="Snapshots and Cloning">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE81C;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="NavDownloadsBtn" Content="Multi-Arch &amp; ISO" Tag="downloads"
+                                AutomationProperties.AutomationId="NavDownloadsBtn"
+                                AutomationProperties.Name="Multi-Architecture Lab and OS Downloads"
+                                ToolTipService.ToolTip="Multi-Architecture Lab and OS Downloads">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE774;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            </NavigationView.MenuItems>
+            <NavigationView.FooterMenuItems>
+            <NavigationViewItem x:Name="NavSettingsBtn" Content="Settings" Tag="settings"
+                                AutomationProperties.AutomationId="NavSettingsBtn"
+                                AutomationProperties.Name="Settings and Diagnostics"
+                                ToolTipService.ToolTip="Settings and Diagnostics">
+                <NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE713;" /></NavigationViewItem.Icon>
+            </NavigationViewItem>
+            </NavigationView.FooterMenuItems>
 
-            <!-- Left Navigation Rail / Sidebar (§63) -->
-            <Border x:Name="SidebarBorder"
-                    Grid.Column="0"
-                    Background="{ThemeResource LayerFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    BorderThickness="0,1,1,0"
-                    Padding="10,12">
-                <Grid AutomationProperties.AutomationId="PrimaryNavigationBar">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-
-                    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel x:Name="SidebarTopStack" Spacing="4">
-                            <!-- Primary New VM CTA -->
-                            <Grid Margin="0,0,0,8">
-                                <Button x:Name="NavWizardBtn"
-                                        Click="OnNavWizardClick"
-                                        Style="{StaticResource AccentButtonStyle}"
-                                        HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Left"
-                                        Padding="14,10"
-                                        CornerRadius="4"
-                                        AutomationProperties.AutomationId="NavWizardBtn"
-                                        AutomationProperties.Name="Create New Virtual Machine"
-                                        ToolTipService.ToolTip="Create a new virtual machine from ISO or preset (Ctrl+N)">
-                                    <Button.KeyboardAccelerators>
-                                        <KeyboardAccelerator Modifiers="Control" Key="N" />
-                                    </Button.KeyboardAccelerators>
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE710;" FontSize="15" />
-                                        <TextBlock x:Name="NavWizardLabel" Text="New VM" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavWizardIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="White"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="3,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Collapsed" />
-                            </Grid>
-
-                            <!-- Home Library -->
-                            <Grid>
-                                <Border x:Name="NavHomeHighlight"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        Visibility="Visible" />
-                                <Button x:Name="NavHomeBtn"
-                                        Style="{StaticResource SidebarNavButtonStyle}"
-                                        Click="OnNavHomeClick"
-                                        AutomationProperties.AutomationId="NavHomeBtn"
-                                        AutomationProperties.Name="Home Virtual Machine Library"
-                                        ToolTipService.ToolTip="View all virtual machines (Alt+1)">
-                                    <Button.KeyboardAccelerators>
-                                        <KeyboardAccelerator Modifiers="Menu" Key="Number1" />
-                                    </Button.KeyboardAccelerators>
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE80F;" FontSize="16" />
-                                        <TextBlock x:Name="NavHomeLabel" Text="Home Library" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavHomeIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="2,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Visible" />
-                            </Grid>
-
-                            <!-- Guest Display -->
-                            <Grid>
-                                <Border x:Name="NavConsoleHighlight"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        Visibility="Collapsed" />
-                                <Button x:Name="NavConsoleBtn"
-                                        Style="{StaticResource SidebarNavButtonStyle}"
-                                        Click="OnNavConsoleClick"
-                                        AutomationProperties.AutomationId="NavConsoleBtn"
-                                        AutomationProperties.Name="Embedded Guest Display Console"
-                                        ToolTipService.ToolTip="Open embedded guest framebuffer console (Alt+2)">
-                                    <Button.KeyboardAccelerators>
-                                        <KeyboardAccelerator Modifiers="Menu" Key="Number2" />
-                                    </Button.KeyboardAccelerators>
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7F4;" FontSize="16" />
-                                        <TextBlock x:Name="NavConsoleLabel" Text="Guest Display" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavConsoleIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="2,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Collapsed" />
-                            </Grid>
-
-                            <!-- Hardware Editor -->
-                            <Grid>
-                                <Border x:Name="NavHardwareHighlight"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        Visibility="Collapsed" />
-                                <Button x:Name="NavHardwareBtn"
-                                        Style="{StaticResource SidebarNavButtonStyle}"
-                                        Click="OnNavHardwareClick"
-                                        AutomationProperties.AutomationId="NavHardwareBtn"
-                                        AutomationProperties.Name="Advanced Hardware Editor"
-                                        ToolTipService.ToolTip="Configure CPU, RAM, disks, network, UEFI, TPM, and raw QEMU args">
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE964;" FontSize="16" />
-                                        <TextBlock x:Name="NavHardwareLabel" Text="Hardware Editor" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavHardwareIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="2,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Collapsed" />
-                            </Grid>
-
-                            <!-- Snapshots & Clone -->
-                            <Grid>
-                                <Border x:Name="NavSnapshotsHighlight"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        Visibility="Collapsed" />
-                                <Button x:Name="NavSnapshotsBtn"
-                                        Style="{StaticResource SidebarNavButtonStyle}"
-                                        Click="OnNavSnapshotsClick"
-                                        AutomationProperties.AutomationId="NavSnapshotsBtn"
-                                        AutomationProperties.Name="Snapshots and Cloning"
-                                        ToolTipService.ToolTip="Manage snapshots, full clones, and linked clones">
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE81C;" FontSize="16" />
-                                        <TextBlock x:Name="NavSnapshotsLabel" Text="Snapshots &amp; Clone" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavSnapshotsIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="2,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Collapsed" />
-                            </Grid>
-
-                            <!-- Multi-Arch & Downloads -->
-                            <Grid>
-                                <Border x:Name="NavDownloadsHighlight"
-                                        CornerRadius="6"
-                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        Visibility="Collapsed" />
-                                <Button x:Name="NavDownloadsBtn"
-                                        Style="{StaticResource SidebarNavButtonStyle}"
-                                        Click="OnNavDownloadsClick"
-                                        AutomationProperties.AutomationId="NavDownloadsBtn"
-                                        AutomationProperties.Name="Multi-Architecture Lab and OS Downloads"
-                                        ToolTipService.ToolTip="Download official distros or provision bootable multi-architecture VMs">
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE774;" FontSize="16" />
-                                        <TextBlock x:Name="NavDownloadsLabel" Text="Multi-Arch &amp; ISO" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <Border x:Name="NavDownloadsIndicator"
-                                        Width="3"
-                                        Height="16"
-                                        CornerRadius="1.5"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        HorizontalAlignment="Left"
-                                        VerticalAlignment="Center"
-                                        Margin="2,0,0,0"
-                                        IsHitTestVisible="False"
-                                        Visibility="Collapsed" />
-                            </Grid>
-                        </StackPanel>
-                    </ScrollViewer>
-
-                    <!-- Sidebar Footer Utility & Settings -->
-                    <StackPanel Grid.Row="1" Spacing="4" Padding="0,8,0,0">
-                        <Border Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="4,0,4,6" />
-
-                        <Button x:Name="QuickShowcaseBtn"
-                                Style="{StaticResource SidebarNavButtonStyle}"
-                                Click="OnProvisionShowcaseClick"
-                                AutomationProperties.AutomationId="ProvisionMultiArchBtn"
-                                AutomationProperties.Name="Provision synthetic demo VMs (not real OS installs)"
-                                ToolTipService.ToolTip="Provision synthetic demo VMs (not real OS installs) across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64">
-                            <StackPanel Orientation="Horizontal" Spacing="12">
-                                <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="16" />
-                                <TextBlock x:Name="QuickShowcaseLabel" Text="Provision synthetic demo VMs (not real OS installs)" VerticalAlignment="Center" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </Button>
-
-                        <Grid>
-                            <Border x:Name="NavSettingsHighlight"
-                                    CornerRadius="6"
-                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                    Visibility="Collapsed" />
-                            <Button x:Name="NavSettingsBtn"
-                                    Style="{StaticResource SidebarNavButtonStyle}"
-                                    Click="OnNavSettingsClick"
-                                    AutomationProperties.AutomationId="NavSettingsBtn"
-                                    AutomationProperties.Name="Settings and Diagnostics"
-                                    ToolTipService.ToolTip="Global preferences, WHPX status, QEMU runtime, and diagnostics">
-                                <StackPanel Orientation="Horizontal" Spacing="12">
-                                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE713;" FontSize="16" />
-                                    <TextBlock x:Name="NavSettingsLabel" Text="Settings" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                            <Border x:Name="NavSettingsIndicator"
-                                    Width="3"
-                                    Height="16"
-                                    CornerRadius="1.5"
-                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                    HorizontalAlignment="Left"
-                                    VerticalAlignment="Center"
-                                    Margin="2,0,0,0"
-                                    IsHitTestVisible="False"
-                                    Visibility="Collapsed" />
-                        </Grid>
-                    </StackPanel>
-                </Grid>
-            </Border>
-
-            <!-- Main Content Workspace -->
-            <Grid x:Name="WorkspaceGrid" Grid.Column="1" Padding="20,14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+            <Grid x:Name="WorkspaceGrid" Padding="20,14">
 
                 <!-- ==================== VIEW 1: HOME VM LIBRARY ==================== -->
                 <Grid x:Name="LibraryViewPanel" Visibility="Visible">
@@ -330,16 +95,27 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <!-- Responsive Library Header -->
-                    <Border x:Name="HomeAccelBanner"
-                            Grid.Row="0"
-                            Margin="0,0,0,14"
-                            Padding="16,12"
-                            CornerRadius="8"
-                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1">
-                        <Grid ColumnSpacing="14" RowSpacing="10">
+                    <!-- Library header: title + search + CommandBar -->
+                    <Grid x:Name="HomeAccelBanner" Grid.Row="0" Margin="0,0,0,12" ColumnSpacing="12" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="BannerHeadlineText" Text="Virtual Machines" Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="BannerDetailText"
+                                       Text="Create, boot, snapshot, and clone virtual machines across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64."
+                                       Style="{StaticResource BodyTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Grid x:Name="LibraryHeaderActions" Grid.Row="0" Grid.Column="1" VerticalAlignment="Center" ColumnSpacing="8" RowSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -349,83 +125,36 @@
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
-                            <StackPanel Grid.Row="0" Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                                <TextBlock x:Name="BannerHeadlineText"
-                                           Text="Virtual Machines"
-                                           Style="{StaticResource SubtitleTextBlockStyle}"
-                                           TextTrimming="CharacterEllipsis" />
-                                <TextBlock x:Name="BannerDetailText"
-                                           Text="Create, boot, snapshot, and clone virtual machines across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64."
-                                           Style="{StaticResource CaptionTextBlockStyle}"
-                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                           TextWrapping="Wrap" />
-                            </StackPanel>
-
-                            <Grid x:Name="LibraryHeaderActions"
-                                  Grid.Row="0"
-                                  Grid.Column="1"
-                                  VerticalAlignment="Center"
-                                  ColumnSpacing="8"
-                                  RowSpacing="8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-
-                                <Grid x:Name="SearchBoxHost" Grid.Row="0" Grid.Column="0">
-                                    <TextBox x:Name="SearchBox"
-                                             Width="220"
-                                             CornerRadius="4"
-                                             Padding="32,5,10,5"
-                                             PlaceholderText="Search VMs, OS, arch..."
-                                             TextChanged="OnSearchBoxTextChanged"
-                                             AutomationProperties.AutomationId="VmSearchBox"
-                                             AutomationProperties.Name="Search Virtual Machines" />
-                                    <FontIcon FontFamily="Segoe Fluent Icons"
-                                              Glyph="&#xE721;"
-                                              FontSize="13"
-                                              Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                              HorizontalAlignment="Left"
-                                              VerticalAlignment="Center"
-                                              Margin="10,0,0,0"
-                                              IsHitTestVisible="False" />
-                                </Grid>
-
-                                <StackPanel x:Name="LibraryHeaderButtons"
-                                            Grid.Row="0"
-                                            Grid.Column="1"
-                                            Orientation="Horizontal"
-                                            Spacing="8"
-                                            VerticalAlignment="Center">
-                                    <Button x:Name="EnableWhpxBannerBtn"
-                                            CornerRadius="4"
-                                            Click="OnEnableWhpxClick"
-                                            Visibility="Collapsed"
-                                            AutomationProperties.Name="Enable Windows Hypervisor Platform"
-                                            ToolTipService.ToolTip="Request elevation to enable Windows Hypervisor Platform via DISM">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEA18;" FontSize="14" />
-                                            <TextBlock Text="Enable WHPX" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button x:Name="ImportQvmBtn"
-                                            CornerRadius="4"
-                                            Click="OnImportDiskOrPackageClick"
-                                            AutomationProperties.Name="Import Portable VM or Disk Image"
-                                            ToolTipService.ToolTip="Import a .qvm package or virtual disk image (.qcow2, .raw, .vhdx, .vmdk)">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8E5;" FontSize="14" />
-                                            <TextBlock Text="Import .qvm / Disk" />
-                                        </StackPanel>
-                                    </Button>
-                                </StackPanel>
+                            <Grid x:Name="SearchBoxHost" Grid.Row="0" Grid.Column="0">
+                                <TextBox x:Name="SearchBox"
+                                         VerticalAlignment="Center"
+                                         Width="220"
+                                         PlaceholderText="Search VMs, OS, arch..."
+                                         TextChanged="OnSearchBoxTextChanged"
+                                         AutomationProperties.AutomationId="VmSearchBox"
+                                         AutomationProperties.Name="Search Virtual Machines" />
                             </Grid>
+
+                            <CommandBar x:Name="LibraryHeaderButtons" Grid.Row="0" Grid.Column="1" DefaultLabelPosition="Right" Background="Transparent" VerticalAlignment="Center">
+                                <AppBarButton x:Name="EnableWhpxBannerBtn" Label="Enable WHPX" Click="OnEnableWhpxClick" Visibility="Collapsed"
+                                              AutomationProperties.Name="Enable Windows Hypervisor Platform"
+                                              ToolTipService.ToolTip="Request elevation to enable Windows Hypervisor Platform via DISM">
+                                    <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEA18;" /></AppBarButton.Icon>
+                                </AppBarButton>
+                                <AppBarButton x:Name="ImportQvmBtn" Label="Import .qvm / Disk" Click="OnImportDiskOrPackageClick"
+                                              AutomationProperties.Name="Import Portable VM or Disk Image"
+                                              ToolTipService.ToolTip="Import a .qvm package or virtual disk image (.qcow2, .raw, .vhdx, .vmdk)">
+                                    <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8E5;" /></AppBarButton.Icon>
+                                </AppBarButton>
+                                <AppBarButton x:Name="QuickShowcaseBtn" Label="Add demo VMs" Click="OnProvisionShowcaseClick"
+                                              AutomationProperties.AutomationId="ProvisionMultiArchBtn"
+                                              AutomationProperties.Name="Provision synthetic demo VMs (not real OS installs)"
+                                              ToolTipService.ToolTip="Provision synthetic demo VMs (not real OS installs) across x86_64, i386, ARM64, RISC-V 64, and PowerPC 64">
+                                    <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" /></AppBarButton.Icon>
+                                </AppBarButton>
+                            </CommandBar>
                         </Grid>
-                    </Border>
+                    </Grid>
 
                     <!-- VM Grid View -->
                     <GridView x:Name="VmGridView"
@@ -475,30 +204,28 @@
                                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" VerticalAlignment="Top">
                                                 <!-- WHPX Acceleration Badge -->
                                                 <Border Visibility="{x:Bind WhpxBadgeVisibility, Mode=OneWay}"
-                                                        Background="#238636"
-                                                        BorderBrush="#2EA043"
+                                                        Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                                         BorderThickness="1"
                                                         CornerRadius="10"
                                                         Padding="7,2"
                                                         VerticalAlignment="Center"
                                                         ToolTipService.ToolTip="Windows Hypervisor Platform hardware acceleration">
                                                     <StackPanel Orientation="Horizontal" Spacing="4">
-                                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="10" Foreground="White" />
-                                                        <TextBlock Text="{x:Bind AcceleratorBadgeText, Mode=OneWay}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="10" />
+                                                        <TextBlock Text="{x:Bind AcceleratorBadgeText, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                     </StackPanel>
                                                 </Border>
                                                 <!-- TCG Acceleration Badge -->
                                                 <Border Visibility="{x:Bind TcgBadgeVisibility, Mode=OneWay}"
-                                                        Background="#1F6FEB"
-                                                        BorderBrush="#388BFD"
+                                                        Background="{ThemeResource SystemFillColorAttentionBackgroundBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                                         BorderThickness="1"
                                                         CornerRadius="10"
                                                         Padding="7,2"
                                                         VerticalAlignment="Center"
                                                         ToolTipService.ToolTip="QEMU Tiny Code Generator emulation">
                                                     <StackPanel Orientation="Horizontal" Spacing="4">
-                                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE964;" FontSize="10" Foreground="White" />
-                                                        <TextBlock Text="{x:Bind AcceleratorBadgeText, Mode=OneWay}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE964;" FontSize="10" />
+                                                        <TextBlock Text="{x:Bind AcceleratorBadgeText, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                     </StackPanel>
                                                 </Border>
                                                 <!-- Live State Badge -->
@@ -514,7 +241,7 @@
                                                                 <SolidColorBrush Color="{x:Bind StatusDotColor, Mode=OneWay}" />
                                                             </Ellipse.Fill>
                                                         </Ellipse>
-                                                        <TextBlock Text="{x:Bind StatusBadgeText, Mode=OneWay}" FontSize="11" FontWeight="SemiBold" />
+                                                        <TextBlock Text="{x:Bind StatusBadgeText, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                     </StackPanel>
                                                 </Border>
                                             </StackPanel>
@@ -523,7 +250,7 @@
                                         <!-- Guest Screen Preview / Live Framebuffer Thumbnail (§39) -->
                                         <Border Height="144"
                                                 CornerRadius="6"
-                                                Background="#0A0E14"
+                                                Background="{ThemeResource LayerFillColorDefaultBrush}"
                                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                                 BorderThickness="1">
                                             <Grid>
@@ -535,17 +262,17 @@
                                                     <Border Width="42"
                                                             Height="42"
                                                             CornerRadius="21"
-                                                            Background="#1F58A6FF"
-                                                            BorderBrush="#3D58A6FF"
+                                                            Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                                             BorderThickness="1"
                                                             HorizontalAlignment="Center">
                                                         <FontIcon FontFamily="Segoe Fluent Icons"
                                                                   Glyph="{x:Bind IconGlyph, Mode=OneWay}"
                                                                   FontSize="18"
-                                                                  Foreground="#79C0FF" />
+                                                                  Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                                     </Border>
                                                     <TextBlock Text="{x:Bind OsDisplayName, Mode=OneWay}"
-                                                               Foreground="#E6EDF3"
+                                                               Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                                FontWeight="SemiBold"
                                                                FontSize="13"
                                                                HorizontalAlignment="Center"
@@ -734,15 +461,14 @@
                                               AutomationProperties.AutomationId="ConsoleVmSelector"
                                               AutomationProperties.Name="Active Virtual Machine in Console" />
                                     <Border x:Name="ConsoleAccelBadgeBorder"
-                                            Background="#238636"
-                                            BorderBrush="#2EA043"
+                                            Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                             BorderThickness="1"
                                             CornerRadius="10"
                                             Padding="8,3"
                                             VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal" Spacing="5">
-                                            <FontIcon x:Name="ConsoleAccelIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="11" Foreground="White" />
-                                            <TextBlock x:Name="ConsoleAccelBadge" Text="WHPX ACCELERATED" Foreground="White" FontSize="11" FontWeight="SemiBold" />
+                                            <FontIcon x:Name="ConsoleAccelIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="11" />
+                                            <TextBlock x:Name="ConsoleAccelBadge" Text="WHPX ACCELERATED" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                         </StackPanel>
                                     </Border>
                                     <Border Background="{ThemeResource LayerFillColorAltBrush}"
@@ -751,7 +477,7 @@
                                             CornerRadius="10"
                                             Padding="8,3"
                                             VerticalAlignment="Center">
-                                        <TextBlock x:Name="ConsoleStateText" Text="Stopped" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="ConsoleStateText" Text="Stopped" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" VerticalAlignment="Center" />
                                     </Border>
                                 </StackPanel>
 
@@ -770,7 +496,7 @@
                                         </StackPanel>
                                     </Button>
                                     <ToggleButton x:Name="ToggleDevDrawerBtn"
-                                                  Style="{StaticResource ToolbarCompactToggleStyle}"
+                                                 
                                                   Click="OnToggleDevDrawerClick"
                                                   IsChecked="False"
                                                   AutomationProperties.Name="Toggle Serial Console and QMP Inspector Drawer"
@@ -786,26 +512,26 @@
                             <!-- Row 1: Guest Power, Media, Scaling & Window Controls -->
                             <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <Button x:Name="ConsolePauseBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsolePauseClick" AutomationProperties.Name="Pause or Resume VM">
+                                    <Button x:Name="ConsolePauseBtn" Click="OnConsolePauseClick" AutomationProperties.Name="Pause or Resume VM">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon x:Name="ConsolePauseIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE769;" FontSize="13" />
                                             <TextBlock x:Name="ConsolePauseText" Text="Pause" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="ConsoleResetBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleResetClick" AutomationProperties.Name="Reset VM">
+                                    <Button x:Name="ConsoleResetBtn" Click="OnConsoleResetClick" AutomationProperties.Name="Reset VM">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE72C;" FontSize="13" />
                                             <TextBlock Text="Reset" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="ConsoleForceOffBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleForceOffClick" AutomationProperties.Name="Force Stop VM" ToolTipService.ToolTip="Immediately power off the virtual machine">
+                                    <Button x:Name="ConsoleForceOffBtn" Click="OnConsoleForceOffClick" AutomationProperties.Name="Force Stop VM" ToolTipService.ToolTip="Immediately power off the virtual machine">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7E8;" FontSize="13" />
                                             <TextBlock Text="Force Off" />
                                         </StackPanel>
                                     </Button>
                                     <Border Width="1" Height="20" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="2,0" />
-                                    <Button Style="{StaticResource ToolbarCompactButtonStyle}" AutomationProperties.Name="Removable CD/DVD ISO Menu">
+                                    <Button AutomationProperties.Name="Removable CD/DVD ISO Menu">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE958;" FontSize="13" />
                                             <TextBlock Text="CD/ISO" />
@@ -838,19 +564,19 @@
                                         <ComboBoxItem Content="1:1 Pixel" />
                                     </ComboBox>
                                     <Border Width="1" Height="20" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="2,0" />
-                                    <Button x:Name="ConsoleCaptureBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleCaptureScreenshotClick" AutomationProperties.AutomationId="ConsoleCaptureBtn" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Save guest framebuffer screenshot to PNG">
+                                    <Button x:Name="ConsoleCaptureBtn" Click="OnConsoleCaptureScreenshotClick" AutomationProperties.AutomationId="ConsoleCaptureBtn" AutomationProperties.Name="Capture Guest Screenshot" ToolTipService.ToolTip="Save guest framebuffer screenshot to PNG">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE722;" FontSize="13" />
                                             <TextBlock Text="Capture" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="ConsoleDetachBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleDetachWindowClick" AutomationProperties.Name="Detach VM into Separate Window" ToolTipService.ToolTip="Open this VM in a standalone window">
+                                    <Button x:Name="ConsoleDetachBtn" Click="OnConsoleDetachWindowClick" AutomationProperties.Name="Detach VM into Separate Window" ToolTipService.ToolTip="Open this VM in a standalone window">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" FontSize="13" />
                                             <TextBlock Text="Detach" />
                                         </StackPanel>
                                     </Button>
-                                    <Button x:Name="ConsoleFullscreenBtn" Style="{StaticResource ToolbarCompactButtonStyle}" Click="OnConsoleFullscreenClick" AutomationProperties.Name="Toggle Fullscreen Display">
+                                    <Button x:Name="ConsoleFullscreenBtn" Click="OnConsoleFullscreenClick" AutomationProperties.Name="Toggle Fullscreen Display">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <FontIcon x:Name="ConsoleFullscreenIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE740;" FontSize="13" />
                                             <TextBlock x:Name="ConsoleFullscreenText" Text="Fullscreen" />
@@ -936,12 +662,12 @@
                                         <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE756;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                         <TextBlock Text="SERIAL CONSOLE (COM1 / UART)" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                     </StackPanel>
-                                    <Border Grid.Row="1" Background="#0A0E14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="8">
+                                    <Border Grid.Row="1" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="8">
                                         <ScrollViewer>
                                             <TextBlock x:Name="SerialConsoleOutputText"
                                                        FontFamily="Consolas"
                                                        FontSize="11.5"
-                                                       Foreground="#3FB950"
+                                                       Foreground="{ThemeResource SystemFillColorSuccessBrush}"
                                                        TextWrapping="Wrap"
                                                        IsTextSelectionEnabled="True"
                                                        Text="[Serial console connected on loopback socket]" />
@@ -952,8 +678,8 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="SerialInputBox" CornerRadius="4" PlaceholderText="Send serial input..." FontFamily="Consolas" FontSize="12" AutomationProperties.Name="Serial Console Input" />
-                                        <Button Grid.Column="1" CornerRadius="4" Content="Send" Click="OnSendSerialInputClick" AutomationProperties.Name="Send Serial Command" />
+                                        <TextBox x:Name="SerialInputBox" PlaceholderText="Send serial input..." FontFamily="Consolas" FontSize="12" AutomationProperties.Name="Serial Console Input" />
+                                        <Button Grid.Column="1" Content="Send" Click="OnSendSerialInputClick" AutomationProperties.Name="Send Serial Command" />
                                     </Grid>
                                 </Grid>
 
@@ -968,12 +694,12 @@
                                         <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE943;" FontSize="13" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                         <TextBlock Text="QMP PROTOCOL INSPECTOR" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                     </StackPanel>
-                                    <Border Grid.Row="1" Background="#0A0E14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="8">
+                                    <Border Grid.Row="1" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="8">
                                         <ScrollViewer>
                                             <TextBlock x:Name="QmpInspectorOutputText"
                                                        FontFamily="Consolas"
                                                        FontSize="11"
-                                                       Foreground="#E6EDF3"
+                                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                        TextWrapping="Wrap"
                                                        IsTextSelectionEnabled="True"
                                                        Text="&gt; query-status" />
@@ -984,8 +710,8 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBox x:Name="QmpCommandInputBox" CornerRadius="4" Text="query-status" FontFamily="Consolas" FontSize="12" AutomationProperties.Name="QMP Inspector Command Input" />
-                                        <Button Grid.Column="1" CornerRadius="4" Content="Run QMP" Click="OnExecuteQmpInspectorClick" AutomationProperties.Name="Execute QMP Command" />
+                                        <TextBox x:Name="QmpCommandInputBox" Text="query-status" FontFamily="Consolas" FontSize="12" AutomationProperties.Name="QMP Inspector Command Input" />
+                                        <Button Grid.Column="1" Content="Run QMP" Click="OnExecuteQmpInspectorClick" AutomationProperties.Name="Execute QMP Command" />
                                     </Grid>
                                 </Grid>
                             </Grid>
@@ -1020,7 +746,7 @@
 
                 <!-- ==================== VIEW 3: EXPRESS NEW VM WIZARD (§13–§16, §37) ==================== -->
                 <ScrollViewer x:Name="WizardViewPanel" Visibility="Collapsed">
-                    <Border MaxWidth="900"
+                    <Border MaxWidth="1200"
                             HorizontalAlignment="Stretch"
                             Padding="18"
                             CornerRadius="8"
@@ -1060,7 +786,7 @@
                                                  TextChanged="OnWizardIsoPathChanged"
                                                  AutomationProperties.AutomationId="WizardIsoPathBox"
                                                  AutomationProperties.Name="Installer ISO Path" />
-                                        <Button Grid.Column="1" CornerRadius="4" Click="OnWizardBrowseIsoClick" AutomationProperties.Name="Browse for Installer ISO">
+                                        <Button Grid.Column="1" Click="OnWizardBrowseIsoClick" AutomationProperties.Name="Browse for Installer ISO">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8E5;" FontSize="14" />
                                                 <TextBlock Text="Browse ISO" />
@@ -1149,7 +875,7 @@
                                             <Slider x:Name="WizardDiskSlider" Minimum="4" Maximum="256" StepFrequency="4" Value="32" ValueChanged="OnWizardResourceSliderChanged" AutomationProperties.AutomationId="WizardDiskSlider" AutomationProperties.Name="Disk Size GiB" />
                                         </StackPanel>
                                     </Grid>
-                                    <TextBlock x:Name="WizardResourceWarningText" Text="" Foreground="#F0883E" Style="{StaticResource CaptionTextBlockStyle}" Visibility="Collapsed" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="WizardResourceWarningText" Text="" Foreground="{ThemeResource SystemFillColorCautionBrush}" Style="{StaticResource CaptionTextBlockStyle}" Visibility="Collapsed" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
 
@@ -1170,8 +896,8 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
-                                        <TextBox x:Name="WizardUsernameBox" Grid.Row="0" Grid.Column="0" CornerRadius="4" Header="Guest Username" Text="user" />
-                                        <TextBox x:Name="WizardHostnameBox" Grid.Row="0" Grid.Column="1" CornerRadius="4" Header="Guest Hostname" Text="winqemu-vm" />
+                                        <TextBox x:Name="WizardUsernameBox" Grid.Row="0" Grid.Column="0" Header="Guest Username" Text="user" />
+                                        <TextBox x:Name="WizardHostnameBox" Grid.Row="0" Grid.Column="1" Header="Guest Hostname" Text="winqemu-vm" />
                                         <PasswordBox x:Name="WizardPasswordBox" Grid.Row="0" Grid.Column="2" CornerRadius="4" Header="Optional Password (never logged)" />
                                     </Grid>
                                     <CheckBox x:Name="WizardWin11BypassCheck"
@@ -1182,9 +908,9 @@
 
                             <!-- Create Actions -->
                             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                                <Button CornerRadius="4" Content="Cancel" Click="OnNavHomeClick" />
-                                <Button x:Name="WizardCreateOnlyBtn" CornerRadius="4" Content="Create VM" Click="OnWizardCreateClick" AutomationProperties.AutomationId="WizardCreateOnlyBtn" />
-                                <Button x:Name="WizardCreateAndStartBtn" CornerRadius="4" Click="OnWizardCreateAndStartClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="WizardCreateAndStartBtn">
+                                <Button Content="Cancel" Click="OnNavHomeClick" />
+                                <Button x:Name="WizardCreateOnlyBtn" Content="Create VM" Click="OnWizardCreateClick" AutomationProperties.AutomationId="WizardCreateOnlyBtn" />
+                                <Button x:Name="WizardCreateAndStartBtn" Click="OnWizardCreateAndStartClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="WizardCreateAndStartBtn">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                         <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE768;" FontSize="13" />
                                         <TextBlock Text="Create &amp; Start VM" FontWeight="SemiBold" />
@@ -1197,7 +923,7 @@
 
                 <!-- ==================== VIEW 4: ADVANCED HARDWARE EDITOR (§17, §18, §27) ==================== -->
                 <ScrollViewer x:Name="HardwareViewPanel" Visibility="Collapsed">
-                    <Border MaxWidth="960"
+                    <Border MaxWidth="1200"
                             HorizontalAlignment="Stretch"
                             Padding="24"
                             CornerRadius="8"
@@ -1263,28 +989,28 @@
                                 </Grid.RowDefinitions>
 
                                 <StackPanel x:Name="HwCol0Stack" Grid.Row="0" Grid.Column="0" Spacing="8">
-                                    <TextBox x:Name="HwNameBox" CornerRadius="4" Header="VM Name" />
-                                    <TextBox x:Name="HwMachineTypeBox" CornerRadius="4" Header="Machine Type (q35, pc, virt, mac99)" />
-                                    <TextBox x:Name="HwCpuModelBox" CornerRadius="4" Header="CPU Model (max, qemu64, cortex-a72, rv64)" />
+                                    <TextBox x:Name="HwNameBox" Header="VM Name" />
+                                    <TextBox x:Name="HwMachineTypeBox" Header="Machine Type (q35, pc, virt, mac99)" />
+                                    <TextBox x:Name="HwCpuModelBox" Header="CPU Model (max, qemu64, cortex-a72, rv64)" />
                                 </StackPanel>
                                 <StackPanel x:Name="HwCol1Stack" Grid.Row="0" Grid.Column="1" Spacing="8">
-                                    <TextBox x:Name="HwVcpuCountBox" CornerRadius="4" Header="vCPU Cores" />
-                                    <TextBox x:Name="HwMemoryMiBBox" CornerRadius="4" Header="Memory (MiB)" />
-                                    <ComboBox x:Name="HwAcceleratorCombo" CornerRadius="4" Header="Accelerator Mode" HorizontalAlignment="Stretch">
+                                    <TextBox x:Name="HwVcpuCountBox" Header="vCPU Cores" />
+                                    <TextBox x:Name="HwMemoryMiBBox" Header="Memory (MiB)" />
+                                    <ComboBox x:Name="HwAcceleratorCombo" Header="Accelerator Mode" HorizontalAlignment="Stretch">
                                         <ComboBoxItem Content="Auto (Prefer WHPX, fallback TCG)" />
                                         <ComboBoxItem Content="WHPX (Hardware Accelerated)" />
                                         <ComboBoxItem Content="TCG (Software Emulation)" />
                                     </ComboBox>
                                 </StackPanel>
                                 <StackPanel x:Name="HwCol2Stack" Grid.Row="0" Grid.Column="2" Spacing="8">
-                                    <ComboBox x:Name="HwFirmwareCombo" CornerRadius="4" Header="Firmware Type" HorizontalAlignment="Stretch">
+                                    <ComboBox x:Name="HwFirmwareCombo" Header="Firmware Type" HorizontalAlignment="Stretch">
                                         <ComboBoxItem Content="UEFI (OVMF / EDK2)" />
                                         <ComboBoxItem Content="Legacy BIOS (SeaBIOS)" />
                                         <ComboBoxItem Content="OpenBIOS (PowerPC / SPARC)" />
                                         <ComboBoxItem Content="OpenSBI (RISC-V)" />
                                     </ComboBox>
-                                    <TextBox x:Name="HwGpuModelBox" CornerRadius="4" Header="Virtual GPU (virtio-vga, VGA, virtio-gpu-pci)" />
-                                    <TextBox x:Name="HwStorageBusBox" CornerRadius="4" Header="Primary Storage Bus (virtio-blk, sata, nvme, ide)" />
+                                    <TextBox x:Name="HwGpuModelBox" Header="Virtual GPU (virtio-vga, VGA, virtio-gpu-pci)" />
+                                    <TextBox x:Name="HwStorageBusBox" Header="Primary Storage Bus (virtio-blk, sata, nvme, ide)" />
                                 </StackPanel>
                             </Grid>
 
@@ -1338,14 +1064,14 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
-                                        <TextBox x:Name="PfRuleNameBox" Grid.Row="0" Grid.Column="0" CornerRadius="4" PlaceholderText="Rule Name (e.g. SSH)" />
-                                        <ComboBox x:Name="PfProtocolCombo" Grid.Row="0" Grid.Column="1" Width="92" CornerRadius="4" SelectedIndex="0">
+                                        <TextBox x:Name="PfRuleNameBox" Grid.Row="0" Grid.Column="0" PlaceholderText="Rule Name (e.g. SSH)" />
+                                        <ComboBox x:Name="PfProtocolCombo" Grid.Row="0" Grid.Column="1" Width="92" SelectedIndex="0">
                                             <ComboBoxItem Content="TCP" />
                                             <ComboBoxItem Content="UDP" />
                                         </ComboBox>
-                                        <TextBox x:Name="PfHostPortBox" Grid.Row="0" Grid.Column="2" Width="105" CornerRadius="4" PlaceholderText="Host (2222)" Text="2222" />
-                                        <TextBox x:Name="PfGuestPortBox" Grid.Row="0" Grid.Column="3" Width="105" CornerRadius="4" PlaceholderText="Guest (22)" Text="22" />
-                                        <Button x:Name="PfAddBtn" Grid.Row="0" Grid.Column="4" CornerRadius="4" Click="OnAddPortForwardClick" AutomationProperties.Name="Add Port Forward Rule">
+                                        <TextBox x:Name="PfHostPortBox" Grid.Row="0" Grid.Column="2" Width="105" PlaceholderText="Host (2222)" Text="2222" />
+                                        <TextBox x:Name="PfGuestPortBox" Grid.Row="0" Grid.Column="3" Width="105" PlaceholderText="Guest (22)" Text="22" />
+                                        <Button x:Name="PfAddBtn" Grid.Row="0" Grid.Column="4" Click="OnAddPortForwardClick" AutomationProperties.Name="Add Port Forward Rule">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE710;" FontSize="13" />
                                                 <TextBlock Text="Add Rule" />
@@ -1368,8 +1094,8 @@
                                                             <ColumnDefinition Width="*" />
                                                             <ColumnDefinition Width="Auto" />
                                                         </Grid.ColumnDefinitions>
-                                                        <Border Background="#1F6FEB" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
-                                                            <TextBlock Text="{x:Bind ProtocolBadge}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                                        <Border Background="{ThemeResource SystemFillColorAttentionBackgroundBrush}" CornerRadius="4" Padding="7,2" VerticalAlignment="Center">
+                                                            <TextBlock Text="{x:Bind ProtocolBadge}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                         </Border>
                                                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                                             <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}" />
@@ -1403,25 +1129,25 @@
                             <Border Padding="16" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                                 <StackPanel Spacing="10">
                                     <TextBlock Text="Additional Raw QEMU Arguments (Advanced Escape Hatch — §18)" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                                    <TextBox x:Name="HwRawArgsBox" CornerRadius="4" PlaceholderText="Optional extra flags separated by spaces, e.g. -no-hpet" FontFamily="Consolas" />
+                                    <TextBox x:Name="HwRawArgsBox" PlaceholderText="Optional extra flags separated by spaces, e.g. -no-hpet" FontFamily="Consolas" />
                                     <Grid Margin="0,4,0,0" ColumnSpacing="10">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="Diagnostics → Generated QEMU Command Line" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="1" CornerRadius="4" Click="OnCopyGeneratedCommandClick" AutomationProperties.Name="Copy Generated QEMU Command">
+                                        <Button Grid.Column="1" Click="OnCopyGeneratedCommandClick" AutomationProperties.Name="Copy Generated QEMU Command">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" FontSize="13" />
                                                 <TextBlock Text="Copy Command" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
-                                    <Border Background="#0A0E14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12">
+                                    <Border Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12">
                                         <TextBlock x:Name="GeneratedCommandPreviewText"
                                                    FontFamily="Consolas"
                                                    FontSize="11.5"
-                                                   Foreground="#79C0FF"
+                                                   Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                    TextWrapping="Wrap"
                                                    IsTextSelectionEnabled="True" />
                                     </Border>
@@ -1433,7 +1159,7 @@
 
                 <!-- ==================== VIEW 5: SNAPSHOTS & CLONING (§44, §45) ==================== -->
                 <ScrollViewer x:Name="SnapshotsViewPanel" Visibility="Collapsed">
-                    <Border MaxWidth="920"
+                    <Border MaxWidth="1200"
                             HorizontalAlignment="Stretch"
                             Padding="24"
                             CornerRadius="8"
@@ -1467,20 +1193,20 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
-                                        <TextBox x:Name="NewSnapshotNameBox" Grid.Row="0" Grid.Column="0" CornerRadius="4" PlaceholderText="Snapshot name (e.g. Clean Install)" Text="Clean Install" AutomationProperties.AutomationId="NewSnapshotNameBox" />
-                                        <TextBox x:Name="NewSnapshotDescBox" Grid.Row="0" Grid.Column="1" CornerRadius="4" PlaceholderText="Optional description (e.g. Before system updates)" />
-                                        <Button x:Name="TakeSnapshotBtn" Grid.Row="0" Grid.Column="2" CornerRadius="4" Click="OnTakeSnapshotClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="TakeSnapshotBtn">
+                                        <TextBox x:Name="NewSnapshotNameBox" Grid.Row="0" Grid.Column="0" PlaceholderText="Snapshot name (e.g. Clean Install)" Text="Clean Install" AutomationProperties.AutomationId="NewSnapshotNameBox" />
+                                        <TextBox x:Name="NewSnapshotDescBox" Grid.Row="0" Grid.Column="1" PlaceholderText="Optional description (e.g. Before system updates)" />
+                                        <Button x:Name="TakeSnapshotBtn" Grid.Row="0" Grid.Column="2" Click="OnTakeSnapshotClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="TakeSnapshotBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE710;" FontSize="13" />
                                                 <TextBlock Text="Take Snapshot" FontWeight="SemiBold" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
-                                    <Border Background="#0A0E14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,4,0,0">
+                                    <Border Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,4,0,0">
                                         <TextBlock x:Name="SnapshotTreeText"
                                                    FontFamily="Consolas"
                                                    FontSize="12"
-                                                   Foreground="#79C0FF"
+                                                   Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                    TextWrapping="Wrap"
                                                    Text="Current State" />
                                     </Border>
@@ -1492,13 +1218,13 @@
                                               AutomationProperties.Name="Target Snapshot Selector"
                                               AutomationProperties.AutomationId="SnapshotTargetSelector" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button x:Name="RestoreSnapshotBtn" CornerRadius="4" Click="OnRestoreLatestSnapshotClick" AutomationProperties.AutomationId="RestoreLatestSnapshotBtn">
+                                        <Button x:Name="RestoreSnapshotBtn" Click="OnRestoreLatestSnapshotClick" AutomationProperties.AutomationId="RestoreLatestSnapshotBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7A7;" FontSize="13" />
                                                 <TextBlock Text="Restore Selected" />
                                             </StackPanel>
                                         </Button>
-                                        <Button x:Name="DeleteSnapshotBtn" CornerRadius="4" Click="OnDeleteLatestSnapshotClick" AutomationProperties.AutomationId="DeleteLatestSnapshotBtn">
+                                        <Button x:Name="DeleteSnapshotBtn" Click="OnDeleteLatestSnapshotClick" AutomationProperties.AutomationId="DeleteLatestSnapshotBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE74D;" FontSize="13" />
                                                 <TextBlock Text="Delete Selected" />
@@ -1526,12 +1252,12 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
-                                        <TextBox x:Name="CloneVmNameBox" Grid.Row="0" Grid.Column="0" CornerRadius="4" PlaceholderText="New clone VM name..." Text="Cloned VM" AutomationProperties.AutomationId="CloneVmNameBox" />
-                                        <ComboBox x:Name="CloneTypeCombo" Grid.Row="0" Grid.Column="1" CornerRadius="4" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                        <TextBox x:Name="CloneVmNameBox" Grid.Row="0" Grid.Column="0" PlaceholderText="New clone VM name..." Text="Cloned VM" AutomationProperties.AutomationId="CloneVmNameBox" />
+                                        <ComboBox x:Name="CloneTypeCombo" Grid.Row="0" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
                                             <ComboBoxItem Content="Full Clone (Independent)" />
                                             <ComboBoxItem Content="Linked Clone (Overlay)" />
                                         </ComboBox>
-                                        <Button x:Name="ExecuteCloneBtn" Grid.Row="0" Grid.Column="2" CornerRadius="4" Click="OnExecuteCloneVmClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="ExecuteCloneVmBtn">
+                                        <Button x:Name="ExecuteCloneBtn" Grid.Row="0" Grid.Column="2" Click="OnExecuteCloneVmClick" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="ExecuteCloneVmBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" FontSize="13" />
                                                 <TextBlock Text="Clone VM" FontWeight="SemiBold" />
@@ -1552,7 +1278,7 @@
 
                 <!-- ==================== VIEW 6: MULTI-ARCH LAB & OS DOWNLOADS (§38) ==================== -->
                 <ScrollViewer x:Name="DownloadsViewPanel" Visibility="Collapsed">
-                    <Border MaxWidth="960"
+                    <Border MaxWidth="1200"
                             HorizontalAlignment="Stretch"
                             Padding="24"
                             CornerRadius="8"
@@ -1594,13 +1320,13 @@
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
-                                        <Button x:Name="DownloadsProvisionBtn" Grid.Row="0" Grid.Column="0" CornerRadius="4" Click="OnProvisionShowcaseClick" Style="{StaticResource AccentButtonStyle}">
+                                        <Button x:Name="DownloadsProvisionBtn" Grid.Row="0" Grid.Column="0" Click="OnProvisionShowcaseClick" Style="{StaticResource AccentButtonStyle}">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="14" />
                                                 <TextBlock Text="Provision synthetic demo VMs (not real OS installs)" FontWeight="SemiBold" />
                                             </StackPanel>
                                         </Button>
-                                        <Button x:Name="DownloadsBootAllBtn" Grid.Row="0" Grid.Column="1" CornerRadius="4" Click="OnBootAndScreenshotAllShowcaseVmsClick" AutomationProperties.AutomationId="BootAllShowcaseBtn">
+                                        <Button x:Name="DownloadsBootAllBtn" Grid.Row="0" Grid.Column="1" Click="OnBootAndScreenshotAllShowcaseVmsClick" AutomationProperties.AutomationId="BootAllShowcaseBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7F4;" FontSize="14" />
                                                 <TextBlock Text="Boot &amp; Screenshot Synthetic Demo VMs" />
@@ -1637,10 +1363,10 @@
                                                         <StackPanel Orientation="Horizontal" Spacing="8">
                                                             <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
                                                             <Border Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
-                                                                <TextBlock Text="{x:Bind Version}" FontSize="11" FontWeight="SemiBold" />
+                                                                <TextBlock Text="{x:Bind Version}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                             </Border>
-                                                            <Border Background="#1F6FEB" CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
-                                                                <TextBlock Text="{x:Bind ArchitectureText}" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                                            <Border Background="{ThemeResource SystemFillColorAttentionBackgroundBrush}" CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
+                                                                <TextBlock Text="{x:Bind ArchitectureText}" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                                                             </Border>
                                                             <Border Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
                                                                 <TextBlock Text="{x:Bind KindBadgeText}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -1670,7 +1396,7 @@
                                                                 <TextBlock Text="Download &amp; Boot VM" FontWeight="SemiBold" />
                                                             </StackPanel>
                                                         </Button>
-                                                        <Button CornerRadius="4"
+                                                        <Button
                                                                 Padding="10,6"
                                                                 Tag="{x:Bind OfficialSourceUrl}"
                                                                 Click="OnCopyDownloadUrlClick"
@@ -1681,7 +1407,7 @@
                                                                 <TextBlock Text="Copy URL" />
                                                             </StackPanel>
                                                         </Button>
-                                                        <Button CornerRadius="4"
+                                                        <Button
                                                                 Padding="10,6"
                                                                 Tag="{x:Bind OfficialSourceUrl}"
                                                                 Click="OnOpenDownloadUrlClick"
@@ -1710,7 +1436,7 @@
 
                 <!-- ==================== VIEW 7: SETTINGS & DIAGNOSTICS (§48, §49, §50, §93) ==================== -->
                 <ScrollViewer x:Name="SettingsViewPanel" Visibility="Collapsed">
-                    <Border MaxWidth="960"
+                    <Border MaxWidth="1200"
                             HorizontalAlignment="Stretch"
                             Padding="24"
                             CornerRadius="8"
@@ -1750,19 +1476,19 @@
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE771;" FontSize="16" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                             <TextBlock Text="Appearance &amp; VM Storage (§48)" Style="{StaticResource BodyStrongTextBlockStyle}" />
                                         </StackPanel>
-                                        <ComboBox x:Name="ThemeSelectorCombo" CornerRadius="4" Header="Application Theme" SelectedIndex="0" SelectionChanged="OnThemeSelectorChanged" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="ThemeSelectorCombo">
+                                        <ComboBox x:Name="ThemeSelectorCombo" Header="Application Theme" SelectedIndex="0" SelectionChanged="OnThemeSelectorChanged" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="ThemeSelectorCombo">
                                             <ComboBoxItem Content="System Default" />
                                             <ComboBoxItem Content="Light Mode" />
                                             <ComboBoxItem Content="Dark Mode" />
                                         </ComboBox>
-                                        <TextBox x:Name="SettingsStorageDirBox" CornerRadius="4" Header="Default VM Storage Location" />
-                                        <ComboBox x:Name="ClosePolicyCombo" CornerRadius="4" Header="When Closing App While VMs Are Running (§42)" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                        <TextBox x:Name="SettingsStorageDirBox" Header="Default VM Storage Location" />
+                                        <ComboBox x:Name="ClosePolicyCombo" Header="When Closing App While VMs Are Running (§42)" SelectedIndex="0" HorizontalAlignment="Stretch">
                                             <ComboBoxItem Content="Ask every time" />
                                             <ComboBoxItem Content="Keep VMs running in background" />
                                             <ComboBoxItem Content="Shut VMs down gracefully" />
                                             <ComboBoxItem Content="Force stop all VMs" />
                                         </ComboBox>
-                                        <Button CornerRadius="4" Click="OnSaveSettingsClick" Style="{StaticResource AccentButtonStyle}">
+                                        <Button Click="OnSaveSettingsClick" Style="{StaticResource AccentButtonStyle}">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE74E;" FontSize="14" />
                                                 <TextBlock Text="Save Preferences" FontWeight="SemiBold" />
@@ -1810,19 +1536,19 @@
                                                 <RowDefinition Height="Auto" />
                                                 <RowDefinition Height="Auto" />
                                             </Grid.RowDefinitions>
-                                            <Button x:Name="SettingsReprobeBtn" Grid.Row="0" Grid.Column="0" CornerRadius="4" Click="OnReprobeRuntimeClick">
+                                            <Button x:Name="SettingsReprobeBtn" Grid.Row="0" Grid.Column="0" Click="OnReprobeRuntimeClick">
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                                     <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE72C;" FontSize="13" />
                                                     <TextBlock Text="Re-Probe Runtime" />
                                                 </StackPanel>
                                             </Button>
-                                            <Button x:Name="InstallManagedQemuBtn" Grid.Row="0" Grid.Column="1" CornerRadius="4" Click="OnInstallManagedQemuClick">
+                                            <Button x:Name="InstallManagedQemuBtn" Grid.Row="0" Grid.Column="1" Click="OnInstallManagedQemuClick">
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                                     <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE896;" FontSize="13" />
                                                     <TextBlock Text="Install QEMU" />
                                                 </StackPanel>
                                             </Button>
-                                            <Button x:Name="SettingsEnableWhpxBtn" Grid.Row="1" Grid.Column="0" CornerRadius="4" Click="OnEnableWhpxClick">
+                                            <Button x:Name="SettingsEnableWhpxBtn" Grid.Row="1" Grid.Column="0" Click="OnEnableWhpxClick">
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                                     <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEA18;" FontSize="13" />
                                                     <TextBlock Text="Enable WHPX" />
@@ -1845,18 +1571,18 @@
                                             <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE9D9;" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                                             <TextBlock Text="Diagnostics &amp; Readiness Audit (Sanitized)" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
-                                        <Button Grid.Column="1" CornerRadius="4" Click="OnCopyDiagnosticsClick" AutomationProperties.AutomationId="CopyDiagnosticsBtn">
+                                        <Button Grid.Column="1" Click="OnCopyDiagnosticsClick" AutomationProperties.AutomationId="CopyDiagnosticsBtn">
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" FontSize="13" />
                                                 <TextBlock Text="Copy Sanitized Diagnostics" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
-                                    <Border Background="#0A0E14" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12">
+                                    <Border Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="12">
                                         <TextBlock x:Name="DiagnosticsReportText"
                                                    FontFamily="Consolas"
                                                    FontSize="11.5"
-                                                   Foreground="#E6EDF3"
+                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                    TextWrapping="Wrap"
                                                    IsTextSelectionEnabled="True" />
                                     </Border>
@@ -1866,32 +1592,27 @@
                     </Border>
                 </ScrollViewer>
             </Grid>
-        </Grid>
+        </NavigationView>
 
-        <!-- Row 2: Global Status Bar -->
-        <Border Grid.Row="2"
-                Padding="16,0"
-                Background="{ThemeResource LayerFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="0,1,0,0">
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock x:Name="GlobalStatusText"
-                           Text="Ready."
-                           VerticalAlignment="Center"
-                           Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Column="1"
-                           x:Name="GlobalCountText"
-                           Text="0 Virtual Machines"
-                           VerticalAlignment="Center"
-                           Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-            </Grid>
-        </Border>
+        <!-- Single status bar -->
+        <Grid Grid.Row="2" Padding="16,4" ColumnSpacing="16" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="GlobalStatusText" Text="Ready." VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+            <Border x:Name="WhpxStatusPill" Grid.Column="1" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon x:Name="WhpxStatusPillIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE945;" FontSize="12" />
+                    <TextBlock x:Name="WhpxStatusPillText" Text="Probing Acceleration..." Style="{StaticResource CaptionTextBlockStyle}" />
+                </StackPanel>
+            </Border>
+            <Border x:Name="QemuVersionPillBorder" Grid.Column="2" VerticalAlignment="Center">
+                <TextBlock x:Name="QemuVersionPillText" Text="QEMU Runtime" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Border>
+            <TextBlock Grid.Column="3" x:Name="GlobalCountText" Text="0 Virtual Machines" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </Grid>
     </Grid>
 </Window>

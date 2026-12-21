@@ -64,12 +64,8 @@ public sealed partial class VmDisplayWindow : Window
         var isWhpx = string.Equals(session.ActiveAccelerator, "whpx", StringComparison.OrdinalIgnoreCase);
         AccelBadgeText.Text = isWhpx ? "WHPX ACCELERATED" : "TCG EMULATION";
         AccelBadgeIcon.Glyph = isWhpx ? "\uE945" : "\uE964";
-        AccelBadgeBorder.Background = new SolidColorBrush(isWhpx
-            ? Color.FromArgb(255, 0x23, 0x86, 0x36)
-            : Color.FromArgb(255, 0x1F, 0x6F, 0xEB));
-        AccelBadgeBorder.BorderBrush = new SolidColorBrush(isWhpx
-            ? Color.FromArgb(255, 0x2E, 0xA0, 0x43)
-            : Color.FromArgb(255, 0x38, 0x8B, 0xFD));
+        AccelBadgeBorder.Background = MainWindow.ResolveThemeBrush(AccelBadgeBorder, isWhpx ? "SystemFillColorSuccessBackgroundBrush" : "SystemFillColorAttentionBackgroundBrush", Color.FromArgb(255, 0xF6, 0xF6, 0xF6));
+        AccelBadgeBorder.BorderBrush = MainWindow.ResolveThemeBrush(AccelBadgeBorder, "CardStrokeColorDefaultBrush", Color.FromArgb(255, 0x80, 0x80, 0x80));
 
         try
         {

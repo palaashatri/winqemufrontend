@@ -106,7 +106,7 @@ public sealed class UiLayoutTests
             .Where(v => !string.IsNullOrEmpty(v))
             .ToHashSet(StringComparer.Ordinal);
 
-        Assert.Contains("SidebarColumn", mainNames);
+        Assert.Contains("MainNav", mainNames);
         Assert.Contains("WhpxStatusPill", mainNames);
         Assert.Contains("QemuVersionPillBorder", mainNames);
         Assert.Contains("ConsoleAccelBadgeBorder", mainNames);

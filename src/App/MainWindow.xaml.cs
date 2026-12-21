@@ -394,22 +394,19 @@ public sealed partial class MainWindow : Window
 
             if (_viewModel.IsWhpxWorking)
             {
-                WhpxStatusPill.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x23, 0x86, 0x36));
-                WhpxStatusPill.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x2E, 0xA0, 0x43));
+                WhpxStatusPillIcon.Foreground = ResolveThemeBrush(WhpxStatusPillIcon, "SystemFillColorSuccessBrush", Windows.UI.Color.FromArgb(255, 0x0F, 0x7B, 0x0F));
                 WhpxStatusPillIcon.Glyph = "\uE945";
                 WhpxStatusPillText.Text = compactTitleBar ? "WHPX Active" : cleanTitle;
             }
             else if (whpx.CanOfferElevatedEnable)
             {
-                WhpxStatusPill.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x9E, 0x6A, 0x03));
-                WhpxStatusPill.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xD2, 0x99, 0x22));
+                WhpxStatusPillIcon.Foreground = ResolveThemeBrush(WhpxStatusPillIcon, "SystemFillColorCautionBrush", Windows.UI.Color.FromArgb(255, 0x9D, 0x5D, 0x00));
                 WhpxStatusPillIcon.Glyph = "\uE7BA";
                 WhpxStatusPillText.Text = compactTitleBar ? "WHPX Disabled" : cleanTitle;
             }
             else
             {
-                WhpxStatusPill.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x1F, 0x6F, 0xEB));
-                WhpxStatusPill.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x38, 0x8B, 0xFD));
+                WhpxStatusPillIcon.Foreground = ResolveThemeBrush(WhpxStatusPillIcon, "SystemFillColorAttentionBrush", Windows.UI.Color.FromArgb(255, 0x00, 0x5F, 0xB8));
                 WhpxStatusPillIcon.Glyph = "\uE964";
                 WhpxStatusPillText.Text = compactTitleBar ? "TCG Mode" : cleanTitle;
             }
@@ -435,25 +432,48 @@ public sealed partial class MainWindow : Window
         DownloadsViewPanel.Visibility = activePanel == DownloadsViewPanel ? Visibility.Visible : Visibility.Collapsed;
         SettingsViewPanel.Visibility = activePanel == SettingsViewPanel ? Visibility.Visible : Visibility.Collapsed;
 
-        SetSidebarNavSelected(NavHomeHighlight, NavHomeIndicator, NavHomeLabel, activePanel == LibraryViewPanel);
-        SetSidebarNavSelected(NavConsoleHighlight, NavConsoleIndicator, NavConsoleLabel, activePanel == ConsoleViewPanel);
-        SetSidebarNavSelected(null, NavWizardIndicator, NavWizardLabel, activePanel == WizardViewPanel);
-        SetSidebarNavSelected(NavHardwareHighlight, NavHardwareIndicator, NavHardwareLabel, activePanel == HardwareViewPanel);
-        SetSidebarNavSelected(NavSnapshotsHighlight, NavSnapshotsIndicator, NavSnapshotsLabel, activePanel == SnapshotsViewPanel);
-        SetSidebarNavSelected(NavDownloadsHighlight, NavDownloadsIndicator, NavDownloadsLabel, activePanel == DownloadsViewPanel);
-        SetSidebarNavSelected(NavSettingsHighlight, NavSettingsIndicator, NavSettingsLabel, activePanel == SettingsViewPanel);
+        MainNav.SelectedItem = activePanel == LibraryViewPanel ? NavHomeBtn
+            : activePanel == ConsoleViewPanel ? NavConsoleBtn
+            : activePanel == WizardViewPanel ? NavWizardBtn
+            : activePanel == HardwareViewPanel ? NavHardwareBtn
+            : activePanel == SnapshotsViewPanel ? NavSnapshotsBtn
+            : activePanel == DownloadsViewPanel ? NavDownloadsBtn
+            : NavSettingsBtn;
     }
 
-    private static void SetSidebarNavSelected(Border? highlight, Border indicator, TextBlock label, bool isSelected)
+    private void OnMainNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
-        indicator.Visibility = isSelected ? Visibility.Visible : Visibility.Collapsed;
-        if (highlight is not null)
+        if (args.InvokedItemContainer?.Tag is not string tag)
         {
-            highlight.Visibility = isSelected ? Visibility.Visible : Visibility.Collapsed;
-            label.FontWeight = isSelected
-                ? Microsoft.UI.Text.FontWeights.SemiBold
-                : Microsoft.UI.Text.FontWeights.Normal;
+            return;
         }
+
+        RoutedEventArgs e = null!;
+        switch (tag)
+        {
+            case "home": OnNavHomeClick(sender, e); break;
+            case "wizard": OnNavWizardClick(sender, e); break;
+            case "console": OnNavConsoleClick(sender, e); break;
+            case "hardware": OnNavHardwareClick(sender, e); break;
+            case "snapshots": OnNavSnapshotsClick(sender, e); break;
+            case "downloads": OnNavDownloadsClick(sender, e); break;
+            case "settings": OnNavSettingsClick(sender, e); break;
+        }
+    }
+
+    // Minimal pane overlays a toggle button at the top-left; keep content clear of it.
+    private void OnMainNavDisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args)
+    {
+        WorkspaceGrid.Margin = new Thickness(0, args.DisplayMode == NavigationViewDisplayMode.Minimal ? 40 : 0, 0, 0);
+    }
+
+    private void OnNavAcceleratorInvoked(Microsoft.UI.Xaml.Input.KeyboardAccelerator sender, Microsoft.UI.Xaml.Input.KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        RoutedEventArgs e = null!;
+        if (sender.Key == Windows.System.VirtualKey.N) OnNavWizardClick(this, e);
+        else if (sender.Key == Windows.System.VirtualKey.Number1) OnNavHomeClick(this, e);
+        else OnNavConsoleClick(this, e);
     }
 
     private void OnNavHomeClick(object sender, RoutedEventArgs e)
@@ -524,26 +544,12 @@ public sealed partial class MainWindow : Window
         // Adaptive responsive layout for Wide (1420px), Medium, and Snapped Narrow (520px) Windows 11 Snap Layouts (§62, §63)
         var compactTitleBar = width < 720;
         CustomTitleBar.Padding = compactTitleBar ? new Thickness(12, 0, 138, 0) : new Thickness(14, 0, 148, 0);
-        TitleBarSubtitle.Visibility = width >= 760 ? Visibility.Visible : Visibility.Collapsed;
         QemuVersionPillBorder.Visibility = width >= 760 ? Visibility.Visible : Visibility.Collapsed;
         if (_lastCompactTitleBar != compactTitleBar)
         {
             _lastCompactTitleBar = compactTitleBar;
             RefreshTopStatusBanners();
         }
-
-        // Left navigation rail collapses cleanly to 64px compact icon rail below 860px
-        var compactRail = width < 860;
-        SidebarColumn.Width = new GridLength(compactRail ? 64 : 228);
-        SidebarBorder.Padding = compactRail ? new Thickness(8, 12, 8, 12) : new Thickness(10, 12, 10, 12);
-        ApplySidebarButtonLayout(NavWizardBtn, NavWizardLabel, compactRail, isPrimaryCta: true);
-        ApplySidebarButtonLayout(NavHomeBtn, NavHomeLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(NavConsoleBtn, NavConsoleLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(NavHardwareBtn, NavHardwareLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(NavSnapshotsBtn, NavSnapshotsLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(NavDownloadsBtn, NavDownloadsLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(QuickShowcaseBtn, QuickShowcaseLabel, compactRail, isPrimaryCta: false);
-        ApplySidebarButtonLayout(NavSettingsBtn, NavSettingsLabel, compactRail, isPrimaryCta: false);
 
         WorkspaceGrid.Padding = compactTitleBar ? new Thickness(10) : new Thickness(20, 14, 20, 14);
 
@@ -720,15 +726,6 @@ public sealed partial class MainWindow : Window
             Grid.SetColumn(SettingsEnableWhpxBtn, 0);
             Grid.SetColumnSpan(SettingsEnableWhpxBtn, 2);
         }
-    }
-
-    private static void ApplySidebarButtonLayout(Button btn, TextBlock label, bool compactRail, bool isPrimaryCta)
-    {
-        label.Visibility = compactRail ? Visibility.Collapsed : Visibility.Visible;
-        btn.HorizontalContentAlignment = compactRail ? HorizontalAlignment.Center : HorizontalAlignment.Left;
-        btn.Padding = compactRail
-            ? new Thickness(0, 10, 0, 10)
-            : (isPrimaryCta ? new Thickness(14, 10, 14, 10) : new Thickness(14, 9, 14, 9));
     }
 
     private static void SetThreeColResponsive(FrameworkElement c0, FrameworkElement c1, FrameworkElement c2, bool stack)
@@ -1365,15 +1362,15 @@ public sealed partial class MainWindow : Window
         var compactBadge = MainRootGrid.ActualWidth > 0 && MainRootGrid.ActualWidth < 680;
         if (isWhpxActive)
         {
-            ConsoleAccelBadgeBorder.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x23, 0x86, 0x36));
-            ConsoleAccelBadgeBorder.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x2E, 0xA0, 0x43));
+            ConsoleAccelBadgeBorder.Background = ResolveThemeBrush(ConsoleAccelBadgeBorder, "SystemFillColorSuccessBackgroundBrush", Windows.UI.Color.FromArgb(255, 0xDF, 0xF6, 0xDD));
+            ConsoleAccelBadgeBorder.BorderBrush = ResolveThemeBrush(ConsoleAccelBadgeBorder, "CardStrokeColorDefaultBrush", Windows.UI.Color.FromArgb(255, 0x80, 0x80, 0x80));
             ConsoleAccelIcon.Glyph = "\uE945";
             ConsoleAccelBadge.Text = compactBadge ? "WHPX" : "WHPX ACCELERATED";
         }
         else
         {
-            ConsoleAccelBadgeBorder.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x1F, 0x6F, 0xEB));
-            ConsoleAccelBadgeBorder.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x38, 0x8B, 0xFD));
+            ConsoleAccelBadgeBorder.Background = ResolveThemeBrush(ConsoleAccelBadgeBorder, "SystemFillColorAttentionBackgroundBrush", Windows.UI.Color.FromArgb(255, 0xF6, 0xF6, 0xF6));
+            ConsoleAccelBadgeBorder.BorderBrush = ResolveThemeBrush(ConsoleAccelBadgeBorder, "CardStrokeColorDefaultBrush", Windows.UI.Color.FromArgb(255, 0x80, 0x80, 0x80));
             ConsoleAccelIcon.Glyph = "\uE964";
             ConsoleAccelBadge.Text = compactBadge ? "TCG" : "TCG EMULATION";
         }
